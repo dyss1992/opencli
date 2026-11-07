@@ -116,6 +116,7 @@ export function createSlidexGuard(raw: IPage, context: Context, deps: Dependenci
   const retainedFile = path.join(directory, `${digest(store)}.${scope}.retained.json`);
   const attempts: Attempt[] = [];
   let pending: Promise<boolean> | null = null;
+  let refreshedRetained: {file: string; kept: Record<string, unknown>} | undefined;
   const solve = deps.solve ?? (request => python('solve', request));
   const notify = deps.notify ?? (async record => (await python('notify', record)).sent === true);
   const retain = deps.retain ?? (async (target: string) => {
@@ -145,11 +146,24 @@ export function createSlidexGuard(raw: IPage, context: Context, deps: Dependenci
     if (!raw.getActivePage?.()) return null;
     return await raw.evaluate<Probe>(probeScript);
   }
+  async function refreshList(record: Attempt) {
+    await raw.cdp?.('Page.getFrameTree');
+    record.list_refresh = await raw.evaluate(`(() => {
+      const visible = e => {const r=e.getBoundingClientRect();const s=getComputedStyle(e);return r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.display!=='none'&&!e.disabled;};
+      const buttons=[...document.querySelectorAll('button,[role="button"],input[type="button"],input[type="submit"]')].filter(visible);
+      const label=e=>(e.innerText||e.value||e.textContent||'').replace(/\\s+/g,'').trim();
+      const button=buttons.find(e=>label(e)==='搜索')||buttons.find(e=>label(e)==='重置');
+      if(!button) throw Error('slider_passed_refresh_button_missing');
+      button.click();return {clicked:label(button)};
+    })()`);
+    await raw.wait({time: 1});
+  }
   async function recover(hint?: Probe | null): Promise<boolean> {
     if (process.env.OPENCLI_VERIFICATION_FAIL_FAST === '1') throw stopped('验收读取出现验证，立即停止，未自动验证或重试。');
     if (pausedRead) throw stopped(`${store}自动请求已暂停；请手动拖滑块，完成后告诉 Lead 恢复。`);
     assertRunning();
     if (pending) return pending;
+    if (context.entry === 'qn/product-page' && attempts.length) throw stopped('刷新后仍读取失败，停止连续重读。');
     pending = (async () => {
       const meta = hint ?? await probe().catch(() => null);
       if (!meta?.visible) return false;
@@ -204,8 +218,14 @@ export function createSlidexGuard(raw: IPage, context: Context, deps: Dependenci
             collector.unref();
           } finally { fs.closeSync(fd); }
         }
-      try { record.notification_sent = await notify(record); }
-      catch (error) { record.notification_sent = false; record.notification_error = textOf(error); }
+      if (record.passed && context.entry === 'qn/product-page' && context.access === 'read') {
+        await refreshList(record);
+      }
+      if (!record.passed || context.entry !== 'qn/product-page') {
+        record.notification_attempted = true;
+        try { record.notification_sent = await notify(record); }
+        catch (error) { record.notification_sent = false; record.notification_error = textOf(error); }
+      }
       if (!record.passed) throw stopped(`${store} Slidex未通过，已暂停该店自动请求，请手动拖滑块，完成后告诉 Lead 恢复。`);
       return true;
     })();
@@ -320,6 +340,17 @@ export function createSlidexGuard(raw: IPage, context: Context, deps: Dependenci
           if (!bound.page || !raw.setActivePage) throw stopped('本入口页面绑定失败。');
           raw.setActivePage(bound.page);boundRead=true;
           if ((await probe())?.visible) throw stopped('原读取页仍有验证，保留暂停。');
+          if (productRead && !pausedRead && !pauseProbe && fs.existsSync(ownRetained)) {
+            const kept = JSON.parse(fs.readFileSync(ownRetained, 'utf8'));
+            if (kept.page === bound.page && !kept.list_refreshed) {
+              const record: Attempt = { id: randomUUID(), time: new Date().toISOString(), device: os.hostname(),
+                store, profile: context.profile, entry: context.entry, scope, passed: true,
+                business_read_succeeded: null, reason: 'human_passed_retained_page' };
+              attempts.push(record);
+              await refreshList(record);
+              refreshedRetained = {file: ownRetained, kept};
+            }
+          }
         }
         if (pauseProbe && !entryProbe) {
           const readProbe = ['read','order'].includes(process.env.OPENCLI_PAUSE_PROBE_SCOPE ?? '');
@@ -381,12 +412,29 @@ export function createSlidexGuard(raw: IPage, context: Context, deps: Dependenci
           throw stopped('业务读取仍要求验证，已暂停该店自动请求，请手动拖滑块，完成后告诉 Lead 恢复。');
         }
         success = !/"(?:status|状态)"\s*:\s*"(?:error|failed|manual_verification|readback_failed[^"\s]*)"/i.test(textOf(result));
+        if (success && refreshedRetained) fs.writeFileSync(refreshedRetained.file,
+          JSON.stringify({...refreshedRetained.kept, list_refreshed: true}) + '\n', {mode:0o600});
         return result;
+      } catch (error) {
+        if (productRead && attempts.length) attempts.at(-1)!.business_read_error = textOf(error);
+        throw error;
       } finally {
+        if (productRead && attempts.length && !success) {
+          const record = attempts.at(-1)!;
+          record.business_read_succeeded = false;
+          record.reason = 'business_read_failed_after_slider_refresh';
+          pause(record);
+        }
         if (boundRead && !createdProductPage && raw.getActivePage?.()) fs.writeFileSync(pageFile, JSON.stringify({page:raw.getActivePage(),profile:context.profile}));
         if (borrowedRead || createdProductPage && !isPaused()) await sendCommandFull('close-window', readOptions).catch(() => {}); // Bound-session detach preserves the real tab.
         for (const record of attempts) {
           record.business_read_succeeded ??= context.access === 'read' ? record.passed && success : (success ? null : false);
+          if (context.entry === 'qn/product-page' && !record.notification_attempted) {
+            record.notification_attempted = true;
+            try { record.notification_sent = await notify(record); }
+            catch (error) { record.notification_sent = false; record.notification_error = textOf(error); }
+            if (!success) pause(record);
+          }
           fs.appendFileSync(path.join(directory, 'attempts.jsonl'), JSON.stringify(record) + '\n', { mode: 0o600 });
         }
       }
