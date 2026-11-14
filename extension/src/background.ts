@@ -345,7 +345,8 @@ type TargetLease = {
 const automationSessions = new Map<string, TargetLease>();
 const IDLE_TIMEOUT_DEFAULT = 30_000;      // 30s — adapter-driven automation
 const IDLE_TIMEOUT_INTERACTIVE = 600_000; // 10min — human-paced browser:* / operate:*
-const IDLE_TIMEOUT_NONE = -1;             // borrowed bound tabs stay bound until unbound/closed
+const IDLE_TIMEOUT_BORROWED_ADAPTER = 60_000; // Release abandoned adapter bindings; never close the real page.
+const IDLE_TIMEOUT_NONE = -1;             // Explicit browser bindings remain until unbound/closed.
 const REGISTRY_KEY = 'opencli_target_lease_registry_v2';
 const LEASE_IDLE_ALARM_PREFIX = 'opencli:lease-idle:';
 const CONTAINER_TAB_GROUP_TITLE: Record<OwnedWindowRole, string> = {
@@ -466,7 +467,11 @@ function getSessionFromKey(key: string): string {
 
 function getIdleTimeout(key: string): number {
   const session = automationSessions.get(key);
-  if (session?.kind === 'bound') return IDLE_TIMEOUT_NONE;
+  // A killed CLI cannot run its finally block. Adapter borrows must therefore
+  // expire independently of that process, while human browser bindings stay
+  // pinned. Active commands defer release and re-arm the timer on completion.
+  if (session?.kind === 'bound') return getSurfaceFromKey(key) === 'adapter'
+    ? IDLE_TIMEOUT_BORROWED_ADAPTER : IDLE_TIMEOUT_NONE;
   const overrides = sessionOverrides.get(key);
   const adapterPersistent = getSurfaceFromKey(key) === 'adapter'
     && (session?.lifecycle === 'persistent' || overrides?.lifecycle === 'persistent');
@@ -2484,12 +2489,12 @@ async function reconcileTargetLeaseRegistry(): Promise<void> {
         ownedTabIds: stored.ownedTabIds,
         preferredTabId: tabId,
       });
-      const timeout = getIdleTimeout(leaseKey);
       automationSessions.set(leaseKey, {
         ...session,
         idleTimer: null,
         idleDeadlineAt: stored.idleDeadlineAt,
       });
+      const timeout = getIdleTimeout(leaseKey);
       if (session.owned && session.tabPlacement !== 'existing-window') {
         const role = getOwnedWindowRole(leaseKey);
         if (ownedContainers[role].windowId === null) ownedContainers[role].windowId = tab.windowId;

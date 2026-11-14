@@ -2556,6 +2556,73 @@ describe('background tab isolation', () => {
     }));
   });
 
+  it('reclaims an abandoned adapter binding without closing or navigating its real tab', async () => {
+    const { chrome } = createChromeMock();
+    vi.useFakeTimers();
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./background');
+    mod.__test__.setSession(adapterKey('qn-dead-process'), { windowId: 2, owned: false, preferredTabId: 2 });
+    mod.__test__.resetWindowIdleTimer(adapterKey('qn-dead-process'));
+    // No explicit cleanup arrives: the CLI was killed by its parent's timeout.
+    await vi.advanceTimersByTimeAsync(60_001);
+    expect(mod.__test__.getSession(adapterKey('qn-dead-process'))).toBeNull();
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    expect(chrome.tabs.update).not.toHaveBeenCalled();
+    expect(chrome.windows.remove).not.toHaveBeenCalled();
+  });
+
+  it('bounds a restored legacy adapter binding that had no expiry', async () => {
+    const { chrome } = createChromeMock();
+    vi.useFakeTimers();
+    vi.stubGlobal('chrome', chrome);
+    await chrome.storage.session.set({ opencli_target_lease_registry_v2: {
+      version: 2, contextId: 'user-default',
+      ownedContainers: { interactive: { windowId: null }, automation: { windowId: null } },
+      leases: { [adapterKey('legacy-qn')]: {
+        session: 'legacy-qn', surface: 'adapter', kind: 'bound', windowId: 2, owned: false,
+        preferredTabId: 2, ownedTabIds: [2], contextId: 'user-default',
+        ownership: 'borrowed', lifecycle: 'pinned', windowRole: 'borrowed-user',
+        idleDeadlineAt: 0, updatedAt: Date.now() - 3600_000,
+      } },
+    } });
+    const mod = await import('./background');
+    await mod.__test__.reconcileTargetLeaseRegistry();
+    expect(mod.__test__.getSession(adapterKey('legacy-qn'))?.idleDeadlineAt).toBeGreaterThan(Date.now());
+    await vi.advanceTimersByTimeAsync(60_001);
+    expect(mod.__test__.getSession(adapterKey('legacy-qn'))).toBeNull();
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    expect(chrome.windows.remove).not.toHaveBeenCalled();
+  });
+
+  it('keeps an adapter binding while a command is running and expires after completion', async () => {
+    const { chrome, tabs } = createChromeMock();
+    vi.useFakeTimers();
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./background');
+    mod.__test__.setSession(adapterKey('qn-active'), { windowId: 2, owned: false, preferredTabId: 2 });
+    mod.__test__.resetWindowIdleTimer(adapterKey('qn-active'));
+    const started = deferred<void>();
+    const finish = deferred<void>();
+    chrome.tabs.get.mockImplementationOnce(async (id: number) => {
+      started.resolve();
+      await finish.promise;
+      return tabs.find(tab => tab.id === id)!;
+    });
+    const running = mod.__test__.handleCommand({
+      id: 'long-read', action: 'tabs', op: 'list', surface: 'adapter', session: 'qn-active',
+    });
+    await started.promise;
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect(mod.__test__.getSession(adapterKey('qn-active'))).not.toBeNull();
+    finish.resolve();
+    await running;
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(mod.__test__.getSession(adapterKey('qn-active'))).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(2);
+    expect(mod.__test__.getSession(adapterKey('qn-active'))).toBeNull();
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+  });
+
   it('keeps borrowed bound sessions alive without closing the user window on idle', async () => {
     const { chrome } = createChromeMock();
     vi.useFakeTimers();
