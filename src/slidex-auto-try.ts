@@ -426,7 +426,13 @@ export function createSlidexGuard(raw: IPage, context: Context, deps: Dependenci
           pause(record);
         }
         if (boundRead && !createdProductPage && raw.getActivePage?.()) fs.writeFileSync(pageFile, JSON.stringify({page:raw.getActivePage(),profile:context.profile}));
-        if (borrowedRead || createdProductPage && !isPaused()) await sendCommandFull('close-window', readOptions).catch(() => {}); // Bound-session detach preserves the real tab.
+        if (borrowedRead || createdProductPage && !isPaused()) {
+          // Bound-session detach preserves the real tab. A failed cleanup must
+          // be visible in scheduler stderr; the extension idle lease is backup.
+          await sendCommandFull('close-window', readOptions).catch(error => {
+            console.warn(`[opencli] Page binding cleanup failed (${context.profile}, ${context.session}): ${textOf(error)}`);
+          });
+        }
         for (const record of attempts) {
           record.business_read_succeeded ??= context.access === 'read' ? record.passed && success : (success ? null : false);
           if (context.entry === 'qn/product-page' && !record.notification_attempted) {

@@ -59,7 +59,6 @@ var CHROME_METHODS = {
 	"windows.remove": "(windowId: number) => void"
 };
 var ChromeApiError = class extends Error {
-	code;
 	hint;
 	constructor(code, message) {
 		super(message);
@@ -67,7 +66,7 @@ var ChromeApiError = class extends Error {
 	}
 };
 var nativeError = (code, message) => new ChromeApiError(code, message);
-var READ = /* @__PURE__ */ new Set([
+var READ = new Set([
 	"runtime.reload",
 	"tabs.query",
 	"tabs.get",
@@ -209,8 +208,8 @@ var tabFrameContexts = /* @__PURE__ */ new Map();
 var frameTargets = /* @__PURE__ */ new Map();
 var frameTargetKeys = /* @__PURE__ */ new Map();
 var frameTargetCleanupRegistered = false;
-var CDP_RESPONSE_BODY_CAPTURE_LIMIT = 8388608;
-var CDP_REQUEST_BODY_CAPTURE_LIMIT = 1048576;
+var CDP_RESPONSE_BODY_CAPTURE_LIMIT = 8 * 1024 * 1024;
+var CDP_REQUEST_BODY_CAPTURE_LIMIT = 1 * 1024 * 1024;
 var networkCaptures = /* @__PURE__ */ new Map();
 /**
 * Default deadline for a single chrome.debugger command. chrome.debugger has
@@ -926,7 +925,7 @@ async function refreshMappings() {
 var JOURNAL_KEY = "opencli_command_journal_v1";
 var JOURNAL_MAX_ENTRIES = 64;
 /** Results larger than this are not recorded; a replayed id re-fails honestly. */
-var JOURNAL_RESULT_MAX_BYTES = 65536;
+var JOURNAL_RESULT_MAX_BYTES = 64 * 1024;
 var cache = null;
 var writeQueue = Promise.resolve();
 var inFlight = /* @__PURE__ */ new Map();
@@ -1501,7 +1500,7 @@ function generateContextId() {
 	const maxUnbiasedByte = Math.floor(256 / 31) * 31;
 	let id = "";
 	while (id.length < 8) {
-		const bytes = /* @__PURE__ */ new Uint8Array(8);
+		const bytes = new Uint8Array(8);
 		try {
 			crypto.getRandomValues(bytes);
 		} catch {
@@ -1708,6 +1707,7 @@ function scheduleReconnect() {
 var automationSessions = /* @__PURE__ */ new Map();
 var IDLE_TIMEOUT_DEFAULT = 3e4;
 var IDLE_TIMEOUT_INTERACTIVE = 6e5;
+var IDLE_TIMEOUT_BORROWED_ADAPTER = 6e4;
 var IDLE_TIMEOUT_NONE = -1;
 var REGISTRY_KEY = "opencli_target_lease_registry_v2";
 var LEASE_IDLE_ALARM_PREFIX = "opencli:lease-idle:";
@@ -1733,8 +1733,6 @@ var ownedContainers = {
 };
 var interactiveGroupLedger = /* @__PURE__ */ new Set();
 var CommandFailure = class extends Error {
-	code;
-	hint;
 	constructor(code, message, hint) {
 		super(message);
 		this.code = code;
@@ -1779,7 +1777,7 @@ function getSessionFromKey(key) {
 }
 function getIdleTimeout(key) {
 	const session = automationSessions.get(key);
-	if (session?.kind === "bound") return IDLE_TIMEOUT_NONE;
+	if (session?.kind === "bound") return getSurfaceFromKey(key) === "adapter" ? IDLE_TIMEOUT_BORROWED_ADAPTER : IDLE_TIMEOUT_NONE;
 	const overrides = sessionOverrides.get(key);
 	if (getSurfaceFromKey(key) === "adapter" && (session?.lifecycle === "persistent" || overrides?.lifecycle === "persistent")) return IDLE_TIMEOUT_NONE;
 	if (overrides?.idleTimeoutMs !== void 0) return overrides.idleTimeoutMs;
@@ -1824,7 +1822,7 @@ function makeSession(key, session) {
 	return {
 		...session,
 		tabPlacement: session.tabPlacement ?? getTabPlacement(key),
-		...session.owned && (session.tabPlacement ?? getTabPlacement(key)) === "existing-window" ? { ownedTabIds: [.../* @__PURE__ */ new Set([...session.ownedTabIds ?? automationSessions.get(key)?.ownedTabIds ?? [], ...session.preferredTabId === null ? [] : [session.preferredTabId]])] } : {},
+		...session.owned && (session.tabPlacement ?? getTabPlacement(key)) === "existing-window" ? { ownedTabIds: [...new Set([...session.ownedTabIds ?? automationSessions.get(key)?.ownedTabIds ?? [], ...session.preferredTabId === null ? [] : [session.preferredTabId]])] } : {},
 		contextId: currentContextId,
 		ownership,
 		lifecycle: getLeaseLifecycle(key, session.kind),
@@ -2549,7 +2547,7 @@ async function handleCommand(cmd) {
 		return await withLeaseMutation(async () => ({
 			id: cmd.id,
 			ok: true,
-			data: await callChrome(cmd.chromeMethod ?? "", cmd.chromeArgs ?? [], new Set([...automationSessions.values()].map((s) => s.preferredTabId).filter((id) => id !== null)), /* @__PURE__ */ new Set([...interactiveGroupLedger, ...Object.values(ownedContainers).map((c) => c.groupId).filter((id) => id !== null)]))
+			data: await callChrome(cmd.chromeMethod ?? "", cmd.chromeArgs ?? [], new Set([...automationSessions.values()].map((s) => s.preferredTabId).filter((id) => id !== null)), new Set([...interactiveGroupLedger, ...Object.values(ownedContainers).map((c) => c.groupId).filter((id) => id !== null)]))
 		}));
 	} catch (error) {
 		return errorResult(cmd.id, error);
@@ -3270,7 +3268,7 @@ async function handleScreenshot(cmd, leaseKey) {
 	}
 }
 /** CDP methods permitted via the 'cdp' passthrough action. */
-var CDP_ALLOWLIST = /* @__PURE__ */ new Set([
+var CDP_ALLOWLIST = new Set([
 	"Accessibility.enable",
 	"Accessibility.getFullAXTree",
 	"DOM.enable",
@@ -3545,12 +3543,12 @@ async function reconcileTargetLeaseRegistry() {
 				ownedTabIds: stored.ownedTabIds,
 				preferredTabId: tabId
 			});
-			const timeout = getIdleTimeout(leaseKey);
 			automationSessions.set(leaseKey, {
 				...session,
 				idleTimer: null,
 				idleDeadlineAt: stored.idleDeadlineAt
 			});
+			const timeout = getIdleTimeout(leaseKey);
 			if (session.owned && session.tabPlacement !== "existing-window") {
 				const role = getOwnedWindowRole(leaseKey);
 				if (ownedContainers[role].windowId === null) ownedContainers[role].windowId = tab.windowId;
@@ -3561,10 +3559,8 @@ async function reconcileTargetLeaseRegistry() {
 				}
 			}
 			const remaining = stored.idleDeadlineAt > 0 ? stored.idleDeadlineAt - Date.now() : timeout;
-			if (timeout > 0) {
-				if (remaining <= 0) await releaseLease(leaseKey, "reconciled idle expiry");
-				else resetWindowIdleTimer(leaseKey, remaining);
-			}
+			if (timeout > 0) if (remaining <= 0) await releaseLease(leaseKey, "reconciled idle expiry");
+			else resetWindowIdleTimer(leaseKey, remaining);
 		} catch {}
 	}
 	try {
