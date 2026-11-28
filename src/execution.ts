@@ -641,7 +641,13 @@ function resolveSiteSlotPolicy(site: string): SlotPolicy | null {
 }
 
 function resolveAdapterBrowserSession(cmd: CliCommand, siteSession: SiteSessionMode): string {
-  if (siteSession === 'persistent') return `site:${cmd.site}`;
+  if (siteSession === 'persistent') {
+    if (cmd.site === 'qn') {
+      if (cmd.name.startsWith('product-')) return 'site:qn:product';
+      if (cmd.name.startsWith('order-')) return 'site:qn:order';
+    }
+    return `site:${cmd.site}`;
+  }
   return `site:${cmd.site}:${crypto.randomUUID()}`;
 }
 
