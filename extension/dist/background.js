@@ -1788,12 +1788,144 @@ function initialTabIsAvailable(tabId) {
   }
   return true;
 }
+function getFunctionalPathPrefix(parsed) {
+  const segments = parsed.pathname.split("/").filter(Boolean);
+  if (segments.length === 0) return null;
+  if (segments[0] === "home.htm" && segments.length >= 2) {
+    return `/home.htm/${segments[1]}`;
+  }
+  return `/${segments[0]}`;
+}
+function scoreExistingTabMatch(tabUrlStr, targetUrlStr) {
+  if (!tabUrlStr || !isSafeNavigationUrl(tabUrlStr) || !isSafeNavigationUrl(targetUrlStr)) return 0;
+  let tabUrl;
+  let targetUrl;
+  try {
+    tabUrl = new URL(tabUrlStr);
+    targetUrl = new URL(targetUrlStr);
+  } catch {
+    return 0;
+  }
+  if (tabUrl.hostname !== targetUrl.hostname) return 0;
+  if (isTargetUrl(tabUrlStr, targetUrlStr)) return 3;
+  const targetPrefix = getFunctionalPathPrefix(targetUrl);
+  const tabPrefix = getFunctionalPathPrefix(tabUrl);
+  if (targetPrefix !== null) {
+    if (tabPrefix === targetPrefix) return 2;
+    if (targetPrefix.startsWith("/home.htm/")) return 0;
+    return 0;
+  }
+  return 1;
+}
+function removeTabFromIdleSessions(tabId, keepLeaseKey) {
+  for (const [otherKey, otherSession] of automationSessions.entries()) {
+    if (otherKey === keepLeaseKey) continue;
+    if ((activeCommandCounts.get(otherKey) ?? 0) > 0 || !otherSession.owned) continue;
+    const matchesPreferred = otherSession.preferredTabId === tabId;
+    const matchesOwned = otherSession.ownedTabIds?.includes(tabId) === true;
+    if (!matchesPreferred && !matchesOwned) continue;
+    const remainingIds = (otherSession.ownedTabIds ?? []).filter((id) => id !== tabId);
+    if (remainingIds.length === 0 && (matchesPreferred || otherSession.preferredTabId === null)) {
+      if (otherSession.idleTimer) clearTimeout(otherSession.idleTimer);
+      automationSessions.delete(otherKey);
+      sessionOverrides.delete(otherKey);
+      scheduleIdleAlarm(otherKey, IDLE_TIMEOUT_NONE);
+    } else {
+      otherSession.ownedTabIds = remainingIds;
+      if (matchesPreferred) {
+        otherSession.preferredTabId = remainingIds[0] ?? null;
+      }
+    }
+  }
+}
+async function isTabBlankPage(tabId) {
+  if (tabId === null) return false;
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    return !tab.url || tab.url === BLANK_PAGE;
+  } catch {
+    return true;
+  }
+}
+async function findAndAdoptExistingWindowTabUnlocked(leaseKey, targetUrl) {
+  if (getTabPlacement(leaseKey) !== "existing-window" || !isSafeNavigationUrl(targetUrl)) return null;
+  const windows = await chrome.windows.getAll({ windowTypes: ["normal"] });
+  const normalWindowIds = new Set(windows.map((w) => w.id).filter((id) => id !== void 0));
+  if (normalWindowIds.size === 0) return null;
+  const allTabs = await chrome.tabs.query({});
+  const normalTabs = allTabs.filter((t) => t.id !== void 0 && normalWindowIds.has(t.windowId));
+  const occupiedTabIds = new Set(closingTabs);
+  const idleOwnedTabIds = /* @__PURE__ */ new Set();
+  for (const [otherKey, otherSession] of automationSessions.entries()) {
+    if (otherKey === leaseKey) continue;
+    const isBusy = !otherSession.owned || (activeCommandCounts.get(otherKey) ?? 0) > 0;
+    const targetSet = isBusy ? occupiedTabIds : idleOwnedTabIds;
+    if (otherSession.preferredTabId !== null) targetSet.add(otherSession.preferredTabId);
+    for (const id of otherSession.ownedTabIds ?? []) targetSet.add(id);
+  }
+  const scored = normalTabs.filter((tab) => tab.id !== void 0 && !occupiedTabIds.has(tab.id)).map((tab) => ({ tab, score: scoreExistingTabMatch(tab.url, targetUrl) })).filter((entry) => entry.score > 0);
+  if (scored.length === 0) return null;
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    const aDiscarded = a.tab.discarded ? 1 : 0;
+    const bDiscarded = b.tab.discarded ? 1 : 0;
+    if (aDiscarded !== bDiscarded) return aDiscarded - bDiscarded;
+    const aIdleOwned = idleOwnedTabIds.has(a.tab.id) ? 1 : 0;
+    const bIdleOwned = idleOwnedTabIds.has(b.tab.id) ? 1 : 0;
+    if (aIdleOwned !== bIdleOwned) return aIdleOwned - bIdleOwned;
+    return a.tab.id - b.tab.id;
+  });
+  const chosen = scored[0];
+  const chosenTab = chosen.tab;
+  const chosenId = chosenTab.id;
+  if (chosen.score >= 2) {
+    const windowTabCounts = /* @__PURE__ */ new Map();
+    for (const t of normalTabs) {
+      windowTabCounts.set(t.windowId, (windowTabCounts.get(t.windowId) ?? 0) + 1);
+    }
+    for (const entry of scored.slice(1)) {
+      if (entry.score < 2) continue;
+      const dupId = entry.tab.id;
+      const count = windowTabCounts.get(entry.tab.windowId) ?? 0;
+      if (count <= 1) continue;
+      removeTabFromIdleSessions(dupId, leaseKey);
+      await safeDetach(dupId);
+      await chrome.tabs.remove(dupId).catch(() => {
+      });
+      evictTab(dupId);
+      windowTabCounts.set(entry.tab.windowId, count - 1);
+    }
+  }
+  removeTabFromIdleSessions(chosenId, leaseKey);
+  const prevSession = automationSessions.get(leaseKey);
+  const prevBlankId = prevSession?.preferredTabId !== null && prevSession?.preferredTabId !== void 0 && prevSession.preferredTabId !== chosenId && await isTabBlankPage(prevSession.preferredTabId) ? prevSession.preferredTabId : null;
+  setLeaseSession(leaseKey, {
+    session: getSessionFromKey(leaseKey),
+    surface: getSurfaceFromKey(leaseKey),
+    kind: "owned",
+    windowId: chosenTab.windowId,
+    owned: true,
+    preferredTabId: chosenId,
+    tabPlacement: "existing-window",
+    ownedTabIds: [chosenId]
+  });
+  resetWindowIdleTimer(leaseKey);
+  if (prevBlankId !== null) {
+    await closeExistingWindowTab(prevBlankId).catch(() => {
+    });
+  }
+  return { tabId: chosenId, tab: chosenTab };
+}
 async function createOwnedTabLease(leaseKey, initialUrl) {
   return withLeaseMutation(() => createOwnedTabLeaseUnlocked(leaseKey, initialUrl));
 }
 async function createOwnedTabLeaseUnlocked(leaseKey, initialUrl) {
   const targetUrl = initialUrl && isSafeNavigationUrl(initialUrl) ? initialUrl : BLANK_PAGE;
   if (getTabPlacement(leaseKey) === "existing-window") {
+    if (initialUrl && isSafeNavigationUrl(initialUrl)) {
+      const adopted = await findAndAdoptExistingWindowTabUnlocked(leaseKey, initialUrl);
+      if (adopted) return adopted;
+    }
     const windowId2 = await findExistingNormalWindowId();
     const tab2 = await chrome.tabs.create({ windowId: windowId2, url: targetUrl, active: false });
     const tabId2 = tab2.id;
@@ -2353,7 +2485,16 @@ async function handleNavigate(cmd, leaseKey) {
     return { id: cmd.id, ok: false, error: "Blocked URL scheme -- only http:// and https:// are allowed" };
   }
   const cmdTabId = await resolveCommandTabId(cmd);
-  const resolved = await resolveTab(cmdTabId, leaseKey);
+  let resolved = null;
+  if (cmdTabId === void 0 && getTabPlacement(leaseKey) === "existing-window") {
+    const existing = automationSessions.get(leaseKey);
+    if (!existing || existing.preferredTabId === null || await isTabBlankPage(existing.preferredTabId)) {
+      resolved = await withLeaseMutation(() => findAndAdoptExistingWindowTabUnlocked(leaseKey, cmd.url));
+    }
+  }
+  if (!resolved) {
+    resolved = await resolveTab(cmdTabId, leaseKey);
+  }
   const tabId = resolved.tabId;
   const beforeTab = resolved.tab ?? await chrome.tabs.get(tabId);
   const beforeNormalized = normalizeUrlForComparison(beforeTab.url);
@@ -2361,10 +2502,14 @@ async function handleNavigate(cmd, leaseKey) {
   if (beforeTab.status === "complete" && isTargetUrl(beforeTab.url, targetUrl)) {
     return pageScopedResult(cmd.id, tabId, { title: beforeTab.title, url: beforeTab.url, timedOut: false });
   }
-  if (!hasActiveNetworkCapture(tabId)) {
-    await detach(tabId);
+  const releaseAfterNavigation = !hasActiveNetworkCapture(tabId);
+  try {
+    await chrome.tabs.update(tabId, { url: targetUrl });
+  } catch (err) {
+    if (releaseAfterNavigation) await detach(tabId).catch(() => {
+    });
+    throw err;
   }
-  await chrome.tabs.update(tabId, { url: targetUrl });
   let timedOut = false;
   await new Promise((resolve) => {
     let settled = false;
@@ -2403,6 +2548,10 @@ async function handleNavigate(cmd, leaseKey) {
       finish();
     }, 15e3);
   });
+  if (releaseAfterNavigation && !hasActiveNetworkCapture(tabId)) {
+    await detach(tabId).catch(() => {
+    });
+  }
   let tab = await chrome.tabs.get(tabId);
   const postNavigationSession = automationSessions.get(leaseKey);
   if (postNavigationSession && tab.windowId !== postNavigationSession.windowId) {
@@ -2784,10 +2933,16 @@ async function releaseLease(leaseKey, reason = "released") {
     if (session.tabPlacement === "existing-window") {
       const ownedIds = session.ownedTabIds ?? (session.preferredTabId !== null ? [session.preferredTabId] : []);
       for (const ownedId of ownedIds) {
-        await closeExistingWindowTab(ownedId).catch(() => {
-        });
+        const tab = await chrome.tabs.get(ownedId).catch(() => null);
+        await safeDetach(ownedId);
+        if (tab && (!tab.url || tab.url === BLANK_PAGE)) {
+          await closeExistingWindowTab(ownedId).catch(() => {
+          });
+        } else {
+          evictTab(ownedId);
+        }
       }
-      console.log(`[opencli] Released existing-window tab lease(s) [${ownedIds.join(",")}] (session=${session.session}, surface=${session.surface}, ${reason})`);
+      console.log(`[opencli] Released existing-window tab lease(s) [${ownedIds.join(",")}] (preserved workbench tabs, session=${session.session}, surface=${session.surface}, ${reason})`);
     } else {
       const tabId = session.preferredTabId;
       if (tabId !== null) {
