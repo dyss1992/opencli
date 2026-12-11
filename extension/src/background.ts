@@ -534,6 +534,38 @@ async function findExistingNormalWindowId(): Promise<number> {
   return candidate.id;
 }
 
+async function closeTabQuietly(tabId: number, knownTab?: chrome.tabs.Tab | null): Promise<void> {
+  let tab = knownTab;
+  if (!tab) {
+    try {
+      tab = await chrome.tabs.get(tabId);
+    } catch (error) {
+      if (/No tab with id|no longer exists|Unknown tab/.test(error instanceof Error ? error.message : String(error))) {
+        identity.evictTab(tabId);
+        return;
+      }
+      throw error;
+    }
+  }
+  const canAttachForBeforeUnload = !tab.discarded
+    && tab.status !== 'unloaded'
+    && isSafeNavigationUrl(tab.url ?? '');
+  if (canAttachForBeforeUnload) {
+    // Keep CDP attached across chrome.tabs.remove so cdp.ts auto-accepts
+    // Page.javascriptDialogOpening (type === 'beforeunload') without showing a
+    // blocking leave-confirmation modal.
+    await safeEnsureAttached(tabId);
+  } else {
+    await safeDetach(tabId);
+  }
+  try {
+    await chrome.tabs.remove(tabId);
+  } finally {
+    await safeDetach(tabId);
+    identity.evictTab(tabId);
+  }
+}
+
 async function closeExistingWindowTab(tabId: number): Promise<void> {
   let tab: chrome.tabs.Tab;
   try {
@@ -545,14 +577,23 @@ async function closeExistingWindowTab(tabId: number): Promise<void> {
     }
     throw error;
   }
-  await safeDetach(tabId);
   const siblings = await chrome.tabs.query({ windowId: tab.windowId }).catch(() => []);
   if (siblings.length > 0 && !siblings.some(other => other.id !== tabId)) {
-    await chrome.tabs.update(tabId, { url: BLANK_PAGE, active: false }).catch(() => {});
-  } else {
-    await chrome.tabs.remove(tabId);
+    const canAttachForBeforeUnload = !tab.discarded
+      && tab.status !== 'unloaded'
+      && isSafeNavigationUrl(tab.url ?? '');
+    if (canAttachForBeforeUnload) {
+      await safeEnsureAttached(tabId);
+    }
+    try {
+      await chrome.tabs.update(tabId, { url: BLANK_PAGE, active: false }).catch(() => {});
+    } finally {
+      await safeDetach(tabId);
+      identity.evictTab(tabId);
+    }
+    return;
   }
-  identity.evictTab(tabId);
+  await closeTabQuietly(tabId, tab);
 }
 
 function emptyRegistry(): StoredRegistry {
@@ -651,6 +692,15 @@ function scheduleIdleAlarm(leaseKey: string, timeout: number): void {
     }
   } catch {
     // setTimeout remains the in-process fast path; alarms are the MV3 restart recovery path.
+  }
+}
+
+async function safeEnsureAttached(tabId: number): Promise<void> {
+  try {
+    const ensureAttached = (executor as unknown as { ensureAttached?: (tabId: number, aggressiveRetry?: boolean) => Promise<void> }).ensureAttached;
+    if (typeof ensureAttached === 'function') await ensureAttached(tabId, false);
+  } catch {
+    // Best-effort: beforeunload auto-accept requires an attached tab when available.
   }
 }
 
@@ -1225,15 +1275,7 @@ async function isTabBlankPage(tabId: number | null): Promise<boolean> {
   }
 }
 
-async function findAndAdoptExistingWindowTabUnlocked(leaseKey: string, targetUrl: string): Promise<ResolvedTab | null> {
-  if (getTabPlacement(leaseKey) !== 'existing-window' || !isSafeNavigationUrl(targetUrl)) return null;
-  const windows = await chrome.windows.getAll({ windowTypes: ['normal'] });
-  const normalWindowIds = new Set(windows.map(w => w.id).filter((id): id is number => id !== undefined));
-  if (normalWindowIds.size === 0) return null;
-
-  const allTabs = await chrome.tabs.query({});
-  const normalTabs = allTabs.filter(t => t.id !== undefined && normalWindowIds.has(t.windowId));
-
+function collectOtherSessionTabSets(leaseKey: string): { occupiedTabIds: Set<number>; idleOwnedTabIds: Set<number> } {
   const occupiedTabIds = new Set<number>(closingTabs);
   const idleOwnedTabIds = new Set<number>();
   for (const [otherKey, otherSession] of automationSessions.entries()) {
@@ -1243,47 +1285,69 @@ async function findAndAdoptExistingWindowTabUnlocked(leaseKey: string, targetUrl
     if (otherSession.preferredTabId !== null) targetSet.add(otherSession.preferredTabId);
     for (const id of otherSession.ownedTabIds ?? []) targetSet.add(id);
   }
+  return { occupiedTabIds, idleOwnedTabIds };
+}
 
-  const scored = normalTabs
+async function sweepExtraIdleTabsInWindowUnlocked(
+  leaseKey: string,
+  windowId: number,
+  keepTabIds: Set<number>,
+  knownWindowTabs?: chrome.tabs.Tab[],
+): Promise<void> {
+  const windowTabs = knownWindowTabs ?? await chrome.tabs.query({ windowId }).catch(() => []);
+  if (windowTabs.length <= 1) return;
+  const { occupiedTabIds } = collectOtherSessionTabSets(leaseKey);
+  const protectedIds = new Set<number>([...keepTabIds, ...occupiedTabIds]);
+  let remainingCount = windowTabs.length;
+  for (const tab of windowTabs) {
+    const dupId = tab.id;
+    if (dupId === undefined || protectedIds.has(dupId) || remainingCount <= 1) continue;
+    removeTabFromIdleSessions(dupId, leaseKey);
+    await closeTabQuietly(dupId, tab).catch(() => {});
+    remainingCount -= 1;
+  }
+}
+
+async function findAndAdoptExistingWindowTabUnlocked(leaseKey: string, targetUrl?: string): Promise<ResolvedTab | null> {
+  if (getTabPlacement(leaseKey) !== 'existing-window') return null;
+  if (targetUrl !== undefined && !isSafeNavigationUrl(targetUrl)) return null;
+  const windows = await chrome.windows.getAll({ windowTypes: ['normal'] });
+  const normalWindowIds = new Set(windows.map(w => w.id).filter((id): id is number => id !== undefined));
+  if (normalWindowIds.size === 0) return null;
+
+  const allTabs = await chrome.tabs.query({});
+  const normalTabs = allTabs.filter(t => t.id !== undefined && normalWindowIds.has(t.windowId));
+  if (normalTabs.length === 0) return null;
+
+  const { occupiedTabIds, idleOwnedTabIds } = collectOtherSessionTabSets(leaseKey);
+
+  // Dedicated automation profile: reuse any non-occupied idle tab in the
+  // existing normal window (preferring exact/prefix/host matches first, then
+  // falling back to any other idle tab rather than creating a new tab).
+  const candidates = normalTabs
     .filter(tab => tab.id !== undefined && !occupiedTabIds.has(tab.id))
-    .map(tab => ({ tab, score: scoreExistingTabMatch(tab.url, targetUrl) }))
-    .filter(entry => entry.score > 0);
+    .filter(tab => targetUrl !== undefined || isDebuggableUrl(tab.url))
+    .map(tab => ({ tab, score: targetUrl ? scoreExistingTabMatch(tab.url, targetUrl) : 0 }));
 
-  if (scored.length === 0) return null;
+  if (candidates.length === 0) return null;
 
-  scored.sort((a, b) => {
+  candidates.sort((a, b) => {
     if (b.score !== a.score) return b.score - a.score;
     const aDiscarded = a.tab.discarded ? 1 : 0;
     const bDiscarded = b.tab.discarded ? 1 : 0;
     if (aDiscarded !== bDiscarded) return aDiscarded - bDiscarded;
-    const aIdleOwned = idleOwnedTabIds.has(a.tab.id!) ? 1 : 0;
-    const bIdleOwned = idleOwnedTabIds.has(b.tab.id!) ? 1 : 0;
+    const aSafe = isSafeNavigationUrl(a.tab.url ?? '') ? 0 : 1;
+    const bSafe = isSafeNavigationUrl(b.tab.url ?? '') ? 0 : 1;
+    if (aSafe !== bSafe) return aSafe - bSafe;
+    const aIdleOwned = idleOwnedTabIds.has(a.tab.id!) ? 0 : 1;
+    const bIdleOwned = idleOwnedTabIds.has(b.tab.id!) ? 0 : 1;
     if (aIdleOwned !== bIdleOwned) return aIdleOwned - bIdleOwned;
     return a.tab.id! - b.tab.id!;
   });
 
-  const chosen = scored[0];
+  const chosen = candidates[0];
   const chosenTab = chosen.tab;
   const chosenId = chosenTab.id!;
-
-  // Deduplicate extra idle tabs sharing the same functional path prefix (score >= 2).
-  if (chosen.score >= 2) {
-    const windowTabCounts = new Map<number, number>();
-    for (const t of normalTabs) {
-      windowTabCounts.set(t.windowId, (windowTabCounts.get(t.windowId) ?? 0) + 1);
-    }
-    for (const entry of scored.slice(1)) {
-      if (entry.score < 2) continue;
-      const dupId = entry.tab.id!;
-      const count = windowTabCounts.get(entry.tab.windowId) ?? 0;
-      if (count <= 1) continue;
-      removeTabFromIdleSessions(dupId, leaseKey);
-      await safeDetach(dupId);
-      await chrome.tabs.remove(dupId).catch(() => {});
-      identity.evictTab(dupId);
-      windowTabCounts.set(entry.tab.windowId, count - 1);
-    }
-  }
 
   removeTabFromIdleSessions(chosenId, leaseKey);
 
@@ -1304,7 +1368,13 @@ async function findAndAdoptExistingWindowTabUnlocked(leaseKey: string, targetUrl
   });
   resetWindowIdleTimer(leaseKey);
 
-  if (prevBlankId !== null) {
+  // Sweep all other idle tabs in the adopted window so dedicated worker
+  // profiles stay converged to a single working tab (plus any concurrently
+  // busy tabs in occupiedTabIds).
+  const sameWindowTabs = normalTabs.filter(t => t.windowId === chosenTab.windowId);
+  await sweepExtraIdleTabsInWindowUnlocked(leaseKey, chosenTab.windowId, new Set([chosenId]), sameWindowTabs);
+
+  if (prevBlankId !== null && prevBlankId !== chosenId) {
     await closeExistingWindowTab(prevBlankId).catch(() => {});
   }
 
@@ -1318,10 +1388,9 @@ async function createOwnedTabLease(leaseKey: string, initialUrl?: string): Promi
 async function createOwnedTabLeaseUnlocked(leaseKey: string, initialUrl?: string): Promise<ResolvedTab> {
   const targetUrl = (initialUrl && isSafeNavigationUrl(initialUrl)) ? initialUrl : BLANK_PAGE;
   if (getTabPlacement(leaseKey) === 'existing-window') {
-    if (initialUrl && isSafeNavigationUrl(initialUrl)) {
-      const adopted = await findAndAdoptExistingWindowTabUnlocked(leaseKey, initialUrl);
-      if (adopted) return adopted;
-    }
+    const adoptUrl = (initialUrl && isSafeNavigationUrl(initialUrl)) ? initialUrl : undefined;
+    const adopted = await findAndAdoptExistingWindowTabUnlocked(leaseKey, adoptUrl);
+    if (adopted) return adopted;
     const windowId = await findExistingNormalWindowId();
     const tab = await chrome.tabs.create({ windowId, url: targetUrl, active: false });
     const tabId = tab.id;
@@ -2050,12 +2119,28 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
   const tabId = resolved.tabId;
 
   const beforeTab = resolved.tab ?? await chrome.tabs.get(tabId);
+  if (getTabPlacement(leaseKey) === 'existing-window' && beforeTab.windowId !== undefined) {
+    const activeOwned = new Set<number>([tabId, ...(automationSessions.get(leaseKey)?.ownedTabIds ?? [])]);
+    await withLeaseMutation(() => sweepExtraIdleTabsInWindowUnlocked(leaseKey, beforeTab.windowId, activeOwned));
+  }
   const beforeNormalized = normalizeUrlForComparison(beforeTab.url);
   const targetUrl = cmd.url;
 
   // Fast-path: tab is already at the target URL and fully loaded.
   if (beforeTab.status === 'complete' && isTargetUrl(beforeTab.url, targetUrl)) {
     return pageScopedResult(cmd.id, tabId, { title: beforeTab.title, url: beforeTab.url, timedOut: false });
+  }
+
+  // Ensure CDP is attached on live http(s) tabs before navigation so an adopted
+  // detached tab (e.g. Taobao publish.htm) has Page.javascriptDialogOpening
+  // active to auto-accept any beforeunload dialog raised by chrome.tabs.update.
+  if (
+    getTabPlacement(leaseKey) === 'existing-window'
+    && !beforeTab.discarded
+    && beforeTab.status !== 'unloaded'
+    && isSafeNavigationUrl(beforeTab.url ?? '')
+  ) {
+    await safeEnsureAttached(tabId);
   }
 
   // Detach any existing debugger before top-level navigation unless network
@@ -2179,10 +2264,6 @@ async function handleTabs(cmd: Command, leaseKey: string): Promise<Result> {
       if (cmd.url && !isSafeNavigationUrl(cmd.url)) {
         return { id: cmd.id, ok: false, error: 'Blocked URL scheme -- only http:// and https:// are allowed' };
       }
-      if (!automationSessions.has(leaseKey)) {
-        const created = await createOwnedTabLease(leaseKey, cmd.url);
-        return pageScopedResult(cmd.id, created.tabId, { url: created.tab?.url });
-      }
       if (getTabPlacement(leaseKey) === 'existing-window') {
         const current = automationSessions.get(leaseKey);
         const windowId = current?.windowId ?? await findExistingNormalWindowId();
@@ -2201,6 +2282,10 @@ async function handleTabs(cmd: Command, leaseKey: string): Promise<Result> {
         });
         resetWindowIdleTimer(leaseKey);
         return pageScopedResult(cmd.id, tabId, { url: tab.url });
+      }
+      if (!automationSessions.has(leaseKey)) {
+        const created = await createOwnedTabLease(leaseKey, cmd.url);
+        return pageScopedResult(cmd.id, created.tabId, { url: created.tab?.url });
       }
       const windowId = await getAutomationWindow(leaseKey);
       let tab = await chrome.tabs.create({ windowId, url: cmd.url ?? BLANK_PAGE, active: true });
@@ -2221,18 +2306,35 @@ async function handleTabs(cmd: Command, leaseKey: string): Promise<Result> {
       return pageScopedResult(cmd.id, tabId, { url: tab.url });
     }
     case 'close': {
+      const closeTargetTab = async (tabId: number): Promise<void> => {
+        const currentSession = automationSessions.get(leaseKey);
+        if (currentSession?.owned && currentSession.tabPlacement === 'existing-window') {
+          await closeExistingWindowTab(tabId);
+          const remainingIds = (currentSession.ownedTabIds ?? []).filter(id => id !== tabId);
+          if (remainingIds.length > 0) {
+            currentSession.ownedTabIds = remainingIds;
+            if (currentSession.preferredTabId === tabId) {
+              currentSession.preferredTabId = remainingIds[0];
+            }
+            await persistRuntimeState();
+          } else {
+            await removeLeaseSession(leaseKey);
+          }
+          return;
+        }
+        if (currentSession?.preferredTabId === tabId) {
+          await releaseLease(leaseKey, 'tab close');
+        } else {
+          await safeDetach(tabId);
+          await chrome.tabs.remove(tabId);
+        }
+      };
       if (cmd.index !== undefined) {
         const tabs = await listAutomationWebTabs(leaseKey);
         const target = tabs[cmd.index];
         if (!target?.id) return { id: cmd.id, ok: false, error: `Tab index ${cmd.index} not found` };
         const closedPage = await identity.resolveTargetId(target.id).catch(() => undefined);
-        const currentSession = automationSessions.get(leaseKey);
-        if (currentSession?.preferredTabId === target.id) {
-          await releaseLease(leaseKey, 'tab close');
-        } else {
-          await safeDetach(target.id);
-          await chrome.tabs.remove(target.id);
-        }
+        await closeTargetTab(target.id);
         return { id: cmd.id, ok: true, data: { closed: closedPage } };
       }
       if (cmd.page !== undefined && session?.owned) {
@@ -2255,24 +2357,13 @@ async function handleTabs(cmd: Command, leaseKey: string): Promise<Result> {
           return { id: cmd.id, ok: false, error: `Page is not in the automation container` };
         }
         const closedPage = await identity.resolveTargetId(tabId).catch(() => undefined);
-        if (session.preferredTabId === tabId) {
-          await releaseLease(leaseKey, 'tab close');
-        } else {
-          await safeDetach(tabId);
-          await chrome.tabs.remove(tabId);
-        }
+        await closeTargetTab(tabId);
         return { id: cmd.id, ok: true, data: { closed: closedPage } };
       }
       const cmdTabId = await resolveCommandTabId(cmd);
       const tabId = await resolveTabId(cmdTabId, leaseKey);
       const closedPage = await identity.resolveTargetId(tabId).catch(() => undefined);
-      const currentSession = automationSessions.get(leaseKey);
-      if (currentSession?.preferredTabId === tabId) {
-        await releaseLease(leaseKey, 'tab close');
-      } else {
-        await safeDetach(tabId);
-        await chrome.tabs.remove(tabId);
-      }
+      await closeTargetTab(tabId);
       return { id: cmd.id, ok: true, data: { closed: closedPage } };
     }
     case 'select': {
@@ -2541,16 +2632,28 @@ async function releaseLease(leaseKey: string, reason: string = 'released'): Prom
   if (session.owned) {
     if (session.tabPlacement === 'existing-window') {
       const ownedIds = session.ownedTabIds ?? (session.preferredTabId !== null ? [session.preferredTabId] : []);
+      const keepId = session.preferredTabId ?? ownedIds[0] ?? null;
+      const keepSet = new Set<number>(keepId !== null ? [keepId] : []);
+      await sweepExtraIdleTabsInWindowUnlocked(leaseKey, session.windowId, keepSet);
       for (const ownedId of ownedIds) {
         const tab = await chrome.tabs.get(ownedId).catch(() => null);
+        if (ownedId !== keepId) {
+          if (tab) await closeExistingWindowTab(ownedId).catch(() => {});
+          continue;
+        }
         await safeDetach(ownedId);
         if (tab && (!tab.url || tab.url === BLANK_PAGE)) {
-          await closeExistingWindowTab(ownedId).catch(() => {});
+          const siblings = await chrome.tabs.query({ windowId: tab.windowId }).catch(() => []);
+          if (siblings.some(other => other.id !== ownedId)) {
+            await closeExistingWindowTab(ownedId).catch(() => {});
+          } else {
+            identity.evictTab(ownedId);
+          }
         } else {
           identity.evictTab(ownedId);
         }
       }
-      console.log(`[opencli] Released existing-window tab lease(s) [${ownedIds.join(',')}] (preserved workbench tabs, session=${session.session}, surface=${session.surface}, ${reason})`);
+      console.log(`[opencli] Released existing-window tab lease(s) [${ownedIds.join(',')}] (converged to single tab=${keepId ?? 'none'}, session=${session.session}, surface=${session.surface}, ${reason})`);
     } else {
     const tabId = session.preferredTabId;
     if (tabId !== null) {

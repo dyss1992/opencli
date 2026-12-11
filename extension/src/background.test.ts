@@ -3071,18 +3071,21 @@ describe('background tab isolation', () => {
     expect(chrome.tabs.remove).not.toHaveBeenCalledWith(1);
   });
 
-  it('adopts an existing idle matching-prefix tab on navigate, deduplicates extra same-prefix tabs, never crosses SellManage/trade-platform, and preserves workbench tabs on lease release', async () => {
+  it('adopts an existing idle matching-prefix tab on navigate, sweeps all redundant idle tabs across domains down to 1 tab, and keeps 1 working tab on lease release', async () => {
     const { chrome, tabs } = createChromeMock();
     tabs.splice(
       0,
       tabs.length,
-      { id: 10, windowId: 1, url: 'https://qn.taobao.com/home.htm/trade-platform/tp/order', title: 'Orders', active: true, status: 'complete', groupId: -1 },
-      { id: 11, windowId: 1, url: 'https://qn.taobao.com/home.htm/SellManage/on_sale?current=1', title: 'SellManage 1', active: false, status: 'complete', groupId: -1 },
-      { id: 12, windowId: 1, url: 'https://qn.taobao.com/home.htm/SellManage/all?current=1&pageSize=100', title: 'SellManage 2', active: false, status: 'complete', groupId: -1 },
+      { id: 10, windowId: 1, url: 'https://qn.taobao.com/home.htm/material-center/mine-material/sucai-tu?from=sucaitu', title: '素材中心', active: true, status: 'complete', groupId: -1 },
+      { id: 11, windowId: 1, url: 'https://inventorymanage.taobao.com/qn/inventory/editInventory?itemId=1', title: '库存管理', active: false, status: 'complete', groupId: -1 },
+      { id: 12, windowId: 1, url: 'https://qn.taobao.com/home.htm/SellManage/all?current=1&pageSize=100', title: 'SellManage', active: false, status: 'complete', groupId: -1 },
+      { id: 13, windowId: 1, url: 'https://market.m.taobao.com/app/crs-qn/sucai-selector-ng/index', title: '图片选择器', active: false, status: 'complete', groupId: -1 },
+      { id: 14, windowId: 1, url: 'https://item.upload.taobao.com/sell/v2/publish.htm?itemId=2', title: '淘宝网 - 商品发布', active: false, status: 'complete', groupId: -1 },
     );
+    const windowUpdate = vi.fn(async () => ({}));
     Object.assign(chrome.windows, {
       getAll: vi.fn(async () => [{ id: 1, type: 'normal', focused: false, state: 'normal' }]),
-      update: vi.fn(async () => ({})),
+      update: windowUpdate,
     });
     chrome.tabs.remove = vi.fn(async (id: number) => {
       const idx = tabs.findIndex(t => t.id === id);
@@ -3102,14 +3105,12 @@ describe('background tab isolation', () => {
     });
 
     expect(nav).toMatchObject({ ok: true });
-    // Adopted tab 12 (exact match), closed duplicate SellManage tab 11, kept trade-platform tab 10, created 0 tabs
+    // Adopted exact-match tab 12, swept all 4 redundant idle tabs (10, 11, 13, 14), created 0 tabs, never stole focus
     expect(chrome.tabs.create).not.toHaveBeenCalled();
-    expect(chrome.windows.update).not.toHaveBeenCalled();
-    expect(chrome.tabs.remove).toHaveBeenCalledWith(11);
-    expect(chrome.tabs.remove).not.toHaveBeenCalledWith(10);
-    expect(tabs.map(t => t.id)).toEqual([10, 12]);
+    expect(windowUpdate).not.toHaveBeenCalled();
+    expect(tabs.map(t => t.id)).toEqual([12]);
 
-    // Releasing the lease (close-window) preserves the workbench tab 12
+    // Releasing the lease (close-window) keeps the single working tab 12 warm in the window
     chrome.tabs.remove.mockClear();
     const released = await mod.__test__.handleCommand({
       id: 'adopt-release-1',
@@ -3120,36 +3121,84 @@ describe('background tab isolation', () => {
     });
     expect(released).toMatchObject({ ok: true });
     expect(chrome.tabs.remove).not.toHaveBeenCalled();
-    expect(tabs.map(t => t.id)).toEqual([10, 12]);
+    expect(tabs.map(t => t.id)).toEqual([12]);
   });
 
-  it('does not adopt trade-platform tab when navigating to SellManage', async () => {
+  it('reuses any idle tab across domains without opening a second tab in dedicated existing-window profiles', async () => {
     const { chrome, tabs } = createChromeMock();
     tabs.splice(
       0,
       tabs.length,
-      { id: 20, windowId: 1, url: 'https://qn.taobao.com/home.htm/trade-platform/tp/order', title: 'Orders', active: true, status: 'complete', groupId: -1 },
+      { id: 20, windowId: 1, url: 'https://item.upload.taobao.com/sell/v2/publish.htm?itemId=99', title: '淘宝网 - 商品发布', active: true, status: 'complete', groupId: -1 },
     );
+    const windowUpdate = vi.fn(async () => ({}));
     Object.assign(chrome.windows, {
-      getAll: vi.fn(async () => [{ id: 1, type: 'normal', focused: true, state: 'normal' }]),
+      getAll: vi.fn(async () => [{ id: 1, type: 'normal', focused: false, state: 'normal' }]),
+      update: windowUpdate,
+    });
+    chrome.tabs.remove = vi.fn(async (id: number) => {
+      const idx = tabs.findIndex(t => t.id === id);
+      if (idx >= 0) tabs.splice(idx, 1);
     });
     vi.stubGlobal('chrome', chrome);
 
     const mod = await import('./background');
     const nav = await mod.__test__.handleCommand({
-      id: 'no-cross-nav',
+      id: 'cross-domain-reuse-nav',
       action: 'navigate',
       surface: 'adapter',
-      session: 'qn-sell-manage-test',
+      session: 'site:qn:product',
       url: 'https://qn.taobao.com/home.htm/SellManage/all?current=1&pageSize=100',
       windowMode: 'background',
       tabPlacement: 'existing-window',
     });
 
     expect(nav).toMatchObject({ ok: true });
-    expect(chrome.tabs.create).toHaveBeenCalledWith(expect.objectContaining({
-      windowId: 1,
-      active: false,
-    }));
+    expect(chrome.tabs.create).not.toHaveBeenCalled();
+    expect(windowUpdate).not.toHaveBeenCalled();
+    expect(tabs.map(t => t.id)).toEqual([20]);
+    expect(tabs[0].url).toBe('https://qn.taobao.com/home.htm/SellManage/all?current=1&pageSize=100');
+  });
+
+  it('actually removes an extra tab on explicit tabs close in existing-window mode instead of preserving via releaseLease', async () => {
+    const { chrome, tabs } = createChromeMock();
+    tabs.splice(
+      0,
+      tabs.length,
+      { id: 30, windowId: 1, url: 'https://qn.taobao.com/home.htm/SellManage/all', title: 'SellManage', active: true, status: 'complete', groupId: -1 },
+    );
+    Object.assign(chrome.windows, {
+      getAll: vi.fn(async () => [{ id: 1, type: 'normal', focused: false, state: 'normal' }]),
+    });
+    chrome.tabs.remove = vi.fn(async (id: number) => {
+      const idx = tabs.findIndex(t => t.id === id);
+      if (idx >= 0) tabs.splice(idx, 1);
+    });
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    const created = await mod.__test__.handleCommand({
+      id: 'explicit-new',
+      action: 'tabs',
+      op: 'new',
+      surface: 'adapter',
+      session: 'site:taobao',
+      url: 'https://market.m.taobao.com/app/crs-qn/sucai-selector-ng/index',
+      tabPlacement: 'existing-window',
+    });
+    expect(created.ok).toBe(true);
+    expect(tabs.length).toBe(2);
+
+    const closed = await mod.__test__.handleCommand({
+      id: 'explicit-close',
+      action: 'tabs',
+      op: 'close',
+      surface: 'adapter',
+      session: 'site:taobao',
+      page: created.page,
+      tabPlacement: 'existing-window',
+    });
+    expect(closed.ok).toBe(true);
+    expect(tabs.map(t => t.id)).toEqual([30]);
   });
 });
