@@ -14,6 +14,8 @@ type MockTab = {
   active?: boolean;
   status?: string;
   groupId?: number;
+  pinned?: boolean;
+  discarded?: boolean;
 };
 
 type MockTabGroup = {
@@ -162,7 +164,7 @@ function createChromeMock() {
         removeEmptyGroups();
       }),
       onUpdated: { addListener: vi.fn(), removeListener: vi.fn() } as Listener<(id: number, info: chrome.tabs.TabChangeInfo) => void>,
-      onRemoved: { addListener: vi.fn() } as Listener<(tabId: number) => void>,
+      onRemoved: { addListener: vi.fn(), removeListener: vi.fn() } as Listener<(tabId: number) => void>,
     },
     tabGroups: {
       TAB_GROUP_ID_NONE: -1,
@@ -3009,9 +3011,13 @@ describe('background tab isolation', () => {
   });
 
   it('reuses an existing normal window with inactive tabs and no tab groups when tabPlacement is existing-window', async () => {
-    const { chrome } = createChromeMock();
+    const { chrome, tabs } = createChromeMock();
     Object.assign(chrome.windows, {
       getAll: vi.fn(async () => [{ id: 1, type: 'normal', focused: true, state: 'normal' }]),
+    });
+    chrome.tabs.remove = vi.fn(async (id: number) => {
+      const idx = tabs.findIndex(t => t.id === id);
+      if (idx >= 0) tabs.splice(idx, 1);
     });
     vi.stubGlobal('chrome', chrome);
 
@@ -3071,18 +3077,21 @@ describe('background tab isolation', () => {
     expect(chrome.tabs.remove).not.toHaveBeenCalledWith(1);
   });
 
-  it('adopts an existing idle matching-prefix tab on navigate, deduplicates extra same-prefix tabs, never crosses SellManage/trade-platform, and preserves workbench tabs on lease release', async () => {
+  it('adopts an existing idle matching-prefix tab on navigate, sweeps all redundant idle tabs across domains down to 1 tab, and keeps 1 working tab on lease release', async () => {
     const { chrome, tabs } = createChromeMock();
     tabs.splice(
       0,
       tabs.length,
-      { id: 10, windowId: 1, url: 'https://qn.taobao.com/home.htm/trade-platform/tp/order', title: 'Orders', active: true, status: 'complete', groupId: -1 },
-      { id: 11, windowId: 1, url: 'https://qn.taobao.com/home.htm/SellManage/on_sale?current=1', title: 'SellManage 1', active: false, status: 'complete', groupId: -1 },
-      { id: 12, windowId: 1, url: 'https://qn.taobao.com/home.htm/SellManage/all?current=1&pageSize=100', title: 'SellManage 2', active: false, status: 'complete', groupId: -1 },
+      { id: 10, windowId: 1, url: 'https://qn.taobao.com/home.htm/material-center/mine-material/sucai-tu?from=sucaitu', title: '素材中心', active: true, status: 'complete', groupId: -1 },
+      { id: 11, windowId: 1, url: 'https://inventorymanage.taobao.com/qn/inventory/editInventory?itemId=1', title: '库存管理', active: false, status: 'complete', groupId: -1 },
+      { id: 12, windowId: 1, url: 'https://qn.taobao.com/home.htm/SellManage/all?current=1&pageSize=100', title: 'SellManage', active: false, status: 'complete', groupId: -1 },
+      { id: 13, windowId: 1, url: 'https://market.m.taobao.com/app/crs-qn/sucai-selector-ng/index', title: '图片选择器', active: false, status: 'complete', groupId: -1 },
+      { id: 14, windowId: 1, url: 'https://item.upload.taobao.com/sell/v2/publish.htm?itemId=2', title: '淘宝网 - 商品发布', active: false, status: 'complete', groupId: -1 },
     );
+    const windowUpdate = vi.fn(async () => ({}));
     Object.assign(chrome.windows, {
       getAll: vi.fn(async () => [{ id: 1, type: 'normal', focused: false, state: 'normal' }]),
-      update: vi.fn(async () => ({})),
+      update: windowUpdate,
     });
     chrome.tabs.remove = vi.fn(async (id: number) => {
       const idx = tabs.findIndex(t => t.id === id);
@@ -3102,14 +3111,12 @@ describe('background tab isolation', () => {
     });
 
     expect(nav).toMatchObject({ ok: true });
-    // Adopted tab 12 (exact match), closed duplicate SellManage tab 11, kept trade-platform tab 10, created 0 tabs
+    // Adopted exact-match tab 12, swept all 4 redundant idle tabs (10, 11, 13, 14), created 0 tabs, never stole focus
     expect(chrome.tabs.create).not.toHaveBeenCalled();
-    expect(chrome.windows.update).not.toHaveBeenCalled();
-    expect(chrome.tabs.remove).toHaveBeenCalledWith(11);
-    expect(chrome.tabs.remove).not.toHaveBeenCalledWith(10);
-    expect(tabs.map(t => t.id)).toEqual([10, 12]);
+    expect(windowUpdate).not.toHaveBeenCalled();
+    expect(tabs.map(t => t.id)).toEqual([12]);
 
-    // Releasing the lease (close-window) preserves the workbench tab 12
+    // Releasing the lease (close-window) keeps the single working tab 12 warm in the window
     chrome.tabs.remove.mockClear();
     const released = await mod.__test__.handleCommand({
       id: 'adopt-release-1',
@@ -3120,36 +3127,585 @@ describe('background tab isolation', () => {
     });
     expect(released).toMatchObject({ ok: true });
     expect(chrome.tabs.remove).not.toHaveBeenCalled();
-    expect(tabs.map(t => t.id)).toEqual([10, 12]);
+    expect(tabs.map(t => t.id)).toEqual([12]);
   });
 
-  it('does not adopt trade-platform tab when navigating to SellManage', async () => {
+  it('reuses any idle tab across domains without opening a second tab in dedicated existing-window profiles', async () => {
     const { chrome, tabs } = createChromeMock();
     tabs.splice(
       0,
       tabs.length,
-      { id: 20, windowId: 1, url: 'https://qn.taobao.com/home.htm/trade-platform/tp/order', title: 'Orders', active: true, status: 'complete', groupId: -1 },
+      { id: 20, windowId: 1, url: 'https://item.upload.taobao.com/sell/v2/publish.htm?itemId=99', title: '淘宝网 - 商品发布', active: true, status: 'complete', groupId: -1 },
     );
+    const windowUpdate = vi.fn(async () => ({}));
     Object.assign(chrome.windows, {
-      getAll: vi.fn(async () => [{ id: 1, type: 'normal', focused: true, state: 'normal' }]),
+      getAll: vi.fn(async () => [{ id: 1, type: 'normal', focused: false, state: 'normal' }]),
+      update: windowUpdate,
+    });
+    chrome.tabs.remove = vi.fn(async (id: number) => {
+      const idx = tabs.findIndex(t => t.id === id);
+      if (idx >= 0) tabs.splice(idx, 1);
     });
     vi.stubGlobal('chrome', chrome);
 
     const mod = await import('./background');
     const nav = await mod.__test__.handleCommand({
-      id: 'no-cross-nav',
+      id: 'cross-domain-reuse-nav',
       action: 'navigate',
       surface: 'adapter',
-      session: 'qn-sell-manage-test',
+      session: 'site:qn:product',
       url: 'https://qn.taobao.com/home.htm/SellManage/all?current=1&pageSize=100',
       windowMode: 'background',
       tabPlacement: 'existing-window',
     });
 
     expect(nav).toMatchObject({ ok: true });
-    expect(chrome.tabs.create).toHaveBeenCalledWith(expect.objectContaining({
-      windowId: 1,
-      active: false,
-    }));
+    expect(chrome.tabs.create).not.toHaveBeenCalled();
+    expect(windowUpdate).not.toHaveBeenCalled();
+    expect(tabs.map(t => t.id)).toEqual([20]);
+    expect(tabs[0].url).toBe('https://qn.taobao.com/home.htm/SellManage/all?current=1&pageSize=100');
+  });
+
+  it('actually removes an extra tab on explicit tabs close in existing-window mode instead of preserving via releaseLease', async () => {
+    const { chrome, tabs } = createChromeMock();
+    tabs.splice(
+      0,
+      tabs.length,
+      { id: 30, windowId: 1, url: 'https://qn.taobao.com/home.htm/SellManage/all', title: 'SellManage', active: true, status: 'complete', groupId: -1 },
+    );
+    Object.assign(chrome.windows, {
+      getAll: vi.fn(async () => [{ id: 1, type: 'normal', focused: false, state: 'normal' }]),
+    });
+    chrome.tabs.remove = vi.fn(async (id: number) => {
+      const idx = tabs.findIndex(t => t.id === id);
+      if (idx >= 0) tabs.splice(idx, 1);
+    });
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    const created = await mod.__test__.handleCommand({
+      id: 'explicit-new',
+      action: 'tabs',
+      op: 'new',
+      surface: 'adapter',
+      session: 'site:taobao',
+      url: 'https://market.m.taobao.com/app/crs-qn/sucai-selector-ng/index',
+      tabPlacement: 'existing-window',
+    });
+    expect(created.ok).toBe(true);
+    expect(tabs.length).toBe(2);
+
+    const closed = await mod.__test__.handleCommand({
+      id: 'explicit-close',
+      action: 'tabs',
+      op: 'close',
+      surface: 'adapter',
+      session: 'site:taobao',
+      page: created.page,
+      tabPlacement: 'existing-window',
+    });
+    expect(closed.ok).toBe(true);
+    expect(tabs.map(t => t.id)).toEqual([30]);
+  });
+
+  it('serializes concurrent releaseLease and tabs:new without closing active peer tabs or the last tab in the window', async () => {
+    const { chrome, tabs } = createChromeMock();
+    tabs.splice(
+      0,
+      tabs.length,
+      { id: 100, windowId: 1, url: 'https://qn.taobao.com/home.htm/SellManage/all', title: 'idle-1', active: true, status: 'complete', groupId: -1 },
+      { id: 101, windowId: 1, url: 'https://example.com/extra-idle', title: 'idle-extra', active: false, status: 'complete', groupId: -1 },
+    );
+    Object.assign(chrome.windows, {
+      getAll: vi.fn(async () => [{ id: 1, type: 'normal', focused: false, state: 'normal' }]),
+    });
+    const removeGate = deferred<void>();
+    const events: string[] = [];
+    let releaseEnteredSweep = false;
+    chrome.tabs.remove = vi.fn(async (id: number) => {
+      events.push(`remove:start:${id}`);
+      if (id === 101 && !releaseEnteredSweep) {
+        releaseEnteredSweep = true;
+        await removeGate.promise;
+      }
+      const idx = tabs.findIndex(t => t.id === id);
+      if (idx >= 0) tabs.splice(idx, 1);
+      events.push(`remove:end:${id}`);
+    });
+    const origCreate = chrome.tabs.create;
+    chrome.tabs.create = vi.fn(async (props: { windowId?: number; url?: string; active?: boolean }) => {
+      events.push(`create:${props.url}`);
+      return origCreate(props);
+    });
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    const peerKey = adapterKey('site:qn:product');
+    const releasingKey = adapterKey('site:qn:order');
+
+    // Establish peer session and start an in-flight command so its tab is actively busy.
+    const navA = await mod.__test__.handleCommand({
+      id: 'peer-adopt',
+      action: 'tabs',
+      op: 'new',
+      surface: 'adapter',
+      session: 'site:qn:product',
+      url: 'https://qn.taobao.com/home.htm/product-live',
+      tabPlacement: 'existing-window',
+    });
+    expect(navA.ok).toBe(true);
+    const peerTabId = mod.__test__.getSession(peerKey)!.preferredTabId!;
+
+    const execGate = deferred<unknown>();
+    chrome.debugger.sendCommand = vi.fn(async (_target: unknown, method: string) => {
+      if (method === 'Runtime.evaluate') {
+        await execGate.promise;
+        return { result: { value: 'ok' } };
+      }
+      return {};
+    });
+
+    const activePeerCommand = mod.__test__.handleCommand({
+      id: 'peer-busy-eval',
+      action: 'exec',
+      surface: 'adapter',
+      session: 'site:qn:product',
+      code: '1 + 1',
+      tabPlacement: 'existing-window',
+    });
+
+    // Establish releasing session owning its own tab.
+    const releasingCreate = await mod.__test__.handleCommand({
+      id: 'releasing-new',
+      action: 'tabs',
+      op: 'new',
+      surface: 'adapter',
+      session: 'site:qn:order',
+      url: 'https://qn.taobao.com/home.htm/order-live',
+      tabPlacement: 'existing-window',
+    });
+    expect(releasingCreate.ok).toBe(true);
+    const releasingTabId = mod.__test__.getSession(releasingKey)!.preferredTabId!;
+
+    events.length = 0;
+    // Concurrently trigger releaseLease on session B and tabs:new on session C.
+    const releasePromise = mod.__test__.releaseLease(releasingKey, 'concurrent-test');
+    const concurrentNewPromise = mod.__test__.handleCommand({
+      id: 'concurrent-new',
+      action: 'tabs',
+      op: 'new',
+      surface: 'adapter',
+      session: 'site:qn:third',
+      url: 'https://qn.taobao.com/home.htm/third-live',
+      tabPlacement: 'existing-window',
+    });
+
+    // Wait a tick so releaseLease enters the sweep on tab 101 and pauses on removeGate.
+    await new Promise(resolve => setTimeout(resolve, 10));
+    // tabs:new must be queued behind releaseLease via withLeaseMutation (not interleaved).
+    expect(events).not.toContain('create:https://qn.taobao.com/home.htm/third-live');
+
+    // Unblock sweep removal and active peer command.
+    removeGate.resolve();
+    const [, concurrentNewRes] = await Promise.all([releasePromise, concurrentNewPromise]);
+    execGate.resolve(undefined);
+    await activePeerCommand;
+
+    expect(concurrentNewRes.ok).toBe(true);
+    const thirdTabId = mod.__test__.getSession(adapterKey('site:qn:third'))!.preferredTabId!;
+    // Active peer tab, releasing session's kept warm tab, and newly created third session tab
+    // must all survive, while extra idle tabs 100 & 101 were swept.
+    expect(tabs.some(t => t.id === peerTabId)).toBe(true);
+    expect(tabs.some(t => t.id === releasingTabId)).toBe(true);
+    expect(tabs.some(t => t.id === thirdTabId)).toBe(true);
+    expect(tabs.some(t => t.id === 101)).toBe(false);
+    expect(events.indexOf('remove:end:101')).toBeLessThan(events.indexOf('create:https://qn.taobao.com/home.htm/third-live'));
+
+    // Direct concurrency guard on closeTabQuietly: if sibling disappears mid-attach,
+    // never call chrome.tabs.remove on the last surviving tab.
+    tabs.splice(
+      0,
+      tabs.length,
+      { id: 90, windowId: 1, url: 'https://example.com/a', title: 'a', active: true, status: 'complete', groupId: -1 },
+      { id: 91, windowId: 1, url: 'https://example.com/b', title: 'b', active: false, status: 'complete', groupId: -1 },
+    );
+    chrome.tabs.remove.mockClear();
+    chrome.debugger.detach = vi.fn(async () => {});
+    chrome.debugger.attach = vi.fn(async () => {
+      // Simulate concurrent close removing tab 90 while attach is in flight.
+      const idx = tabs.findIndex(t => t.id === 90);
+      if (idx >= 0) tabs.splice(idx, 1);
+    });
+    await mod.__test__.closeTabQuietly(91);
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    expect(tabs.map(t => t.id)).toEqual([91]);
+  });
+
+  it('never adopts or sweeps pinned tabs in existing-window mode', async () => {
+    const { chrome, tabs } = createChromeMock();
+    tabs.splice(
+      0,
+      tabs.length,
+      { id: 10, windowId: 1, url: 'https://qn.taobao.com/home.htm/SellManage/all', title: 'Pinned Exact', active: true, status: 'complete', groupId: -1, pinned: true },
+      { id: 11, windowId: 1, url: 'https://example.com/pinned-doc', title: 'Pinned Doc', active: false, status: 'complete', groupId: -1, pinned: true },
+      { id: 12, windowId: 1, url: 'https://example.com/idle-1', title: 'Idle 1', active: false, status: 'complete', groupId: -1, pinned: false },
+      { id: 13, windowId: 1, url: 'https://example.com/idle-2', title: 'Idle 2', active: false, status: 'complete', groupId: -1, pinned: false },
+    );
+    Object.assign(chrome.windows, {
+      getAll: vi.fn(async () => [{ id: 1, type: 'normal', focused: false, state: 'normal' }]),
+    });
+    chrome.tabs.remove = vi.fn(async (id: number) => {
+      const idx = tabs.findIndex(t => t.id === id);
+      if (idx >= 0) tabs.splice(idx, 1);
+    });
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    const nav = await mod.__test__.handleCommand({
+      id: 'pinned-protect-nav',
+      action: 'navigate',
+      surface: 'adapter',
+      session: 'site:qn:product',
+      url: 'https://qn.taobao.com/home.htm/SellManage/all',
+      windowMode: 'background',
+      tabPlacement: 'existing-window',
+    });
+
+    expect(nav.ok).toBe(true);
+    // Must not adopt pinned tab 10 despite exact URL match; adopts unpinned tab 12 instead.
+    expect(mod.__test__.getSession(adapterKey('site:qn:product'))?.preferredTabId).toBe(12);
+    // Pinned tabs 10 and 11 are untouched; extra unpinned idle tab 13 is swept.
+    expect(tabs.map(t => t.id)).toEqual([10, 11, 12]);
+    expect(chrome.tabs.remove).not.toHaveBeenCalledWith(10);
+    expect(chrome.tabs.remove).not.toHaveBeenCalledWith(11);
+    expect(chrome.tabs.remove).toHaveBeenCalledWith(13);
+
+    // When only pinned tabs remain in the window, adopting returns null and creates a new inactive tab.
+    tabs.splice(
+      0,
+      tabs.length,
+      { id: 20, windowId: 1, url: 'https://qn.taobao.com/home.htm/SellManage/all', title: 'Only Pinned', active: true, status: 'complete', groupId: -1, pinned: true },
+    );
+    chrome.tabs.create.mockClear();
+    chrome.tabs.remove.mockClear();
+    const onlyPinnedKey = adapterKey('site:qn:only-pinned');
+    mod.__test__.sessionOverrides.set(onlyPinnedKey, { tabPlacement: 'existing-window' });
+    const createdLease = await mod.__test__.createOwnedTabLease(onlyPinnedKey, undefined);
+    expect(chrome.tabs.create).toHaveBeenCalledWith(expect.objectContaining({ windowId: 1, active: false }));
+    expect(createdLease.tabId).not.toBe(20);
+    expect(chrome.tabs.remove).not.toHaveBeenCalledWith(20);
+  });
+
+  it('falls back to about:blank on tabs:close for the last tab without removing or focusing, enforces ownership, and preserves multi-tab sessions on tabs.onRemoved', async () => {
+    const { chrome, tabs } = createChromeMock();
+    const onRemovedListeners: Array<(tabId: number) => void> = [];
+    chrome.tabs.onRemoved = {
+      addListener: vi.fn((fn: (tabId: number) => void) => { onRemovedListeners.push(fn); }),
+      removeListener: vi.fn((fn: (tabId: number) => void) => {
+        const idx = onRemovedListeners.indexOf(fn);
+        if (idx >= 0) onRemovedListeners.splice(idx, 1);
+      }),
+    };
+    const windowUpdate = vi.fn(async () => ({}));
+    Object.assign(chrome.windows, {
+      getAll: vi.fn(async () => [{ id: 1, type: 'normal', focused: false, state: 'normal' }]),
+      update: windowUpdate,
+    });
+    chrome.tabs.remove = vi.fn(async (id: number) => {
+      const idx = tabs.findIndex(t => t.id === id);
+      if (idx >= 0) tabs.splice(idx, 1);
+      for (const listener of [...onRemovedListeners]) {
+        await listener(id);
+      }
+    });
+    tabs.splice(
+      0,
+      tabs.length,
+      { id: 40, windowId: 1, url: 'https://qn.taobao.com/home.htm/SellManage/all', title: 'SellManage', active: true, status: 'complete', groupId: -1 },
+    );
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    const sessionKey = adapterKey('site:qn:close-test');
+
+    // Adopt the sole tab in the window.
+    const nav = await mod.__test__.handleCommand({
+      id: 'sole-nav',
+      action: 'navigate',
+      surface: 'adapter',
+      session: 'site:qn:close-test',
+      url: 'https://qn.taobao.com/home.htm/SellManage/all',
+      tabPlacement: 'existing-window',
+    });
+    expect(nav.ok).toBe(true);
+    expect(mod.__test__.getSession(sessionKey)?.preferredTabId).toBe(40);
+
+    // Add an unowned sibling tab in the same window and verify tabs:close rejects closing it by page id.
+    tabs.push({ id: 41, windowId: 1, url: 'https://user.example/foreign', title: 'Foreign', active: false, status: 'complete', groupId: -1 });
+    const rejectedClose = await mod.__test__.handleCommand({
+      id: 'close-unowned-page',
+      action: 'tabs',
+      op: 'close',
+      surface: 'adapter',
+      session: 'site:qn:close-test',
+      page: 'target-41',
+      tabPlacement: 'existing-window',
+    });
+    expect(rejectedClose).toMatchObject({ ok: false, error: 'Page is not in the automation container' });
+    expect(tabs.some(t => t.id === 41)).toBe(true);
+
+    // Open a second owned tab (becomes preferredTabId), then close that preferred tab.
+    // Even though chrome.tabs.remove synchronously fires chrome.tabs.onRemoved,
+    // preferredTabId must switch to tab 40 first so the session is NOT wiped.
+    const secondTab = await mod.__test__.handleCommand({
+      id: 'multi-new-2',
+      action: 'tabs',
+      op: 'new',
+      surface: 'adapter',
+      session: 'site:qn:close-test',
+      url: 'https://qn.taobao.com/home.htm/second',
+      tabPlacement: 'existing-window',
+    });
+    expect(secondTab.ok).toBe(true);
+    const secondTabId = mod.__test__.getSession(sessionKey)!.preferredTabId!;
+    expect(secondTabId).not.toBe(40);
+
+    const closeSecond = await mod.__test__.handleCommand({
+      id: 'multi-close-preferred',
+      action: 'tabs',
+      op: 'close',
+      surface: 'adapter',
+      session: 'site:qn:close-test',
+      page: secondTab.page,
+      tabPlacement: 'existing-window',
+    });
+    expect(closeSecond.ok).toBe(true);
+    const survivingSession = mod.__test__.getSession(sessionKey);
+    expect(survivingSession).not.toBeNull();
+    expect(survivingSession?.preferredTabId).toBe(40);
+    expect(survivingSession?.ownedTabIds).toEqual([40]);
+
+    // Remove the unowned tab so tab 40 is once again the last surviving tab in the window.
+    tabs.splice(tabs.findIndex(t => t.id === 41), 1);
+    chrome.tabs.remove.mockClear();
+    chrome.tabs.update.mockClear();
+
+    const closeLast = await mod.__test__.handleCommand({
+      id: 'close-last-tab',
+      action: 'tabs',
+      op: 'close',
+      surface: 'adapter',
+      session: 'site:qn:close-test',
+      page: 'target-40',
+      tabPlacement: 'existing-window',
+    });
+    expect(closeLast.ok).toBe(true);
+    // Must fall back to about:blank with active: false, never call tabs.remove, never steal focus, and clear lease.
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    expect(chrome.tabs.update).toHaveBeenCalledWith(40, { url: 'about:blank', active: false });
+    expect(windowUpdate).not.toHaveBeenCalled();
+    expect(tabs.map(t => ({ id: t.id, url: t.url }))).toEqual([{ id: 40, url: 'about:blank' }]);
+    expect(mod.__test__.getSession(sessionKey)).toBeNull();
+  });
+
+  it('adopts an idle debuggable tab when createOwnedTabLease is called with empty initialUrl in existing-window mode', async () => {
+    const { chrome, tabs } = createChromeMock();
+    tabs.splice(
+      0,
+      tabs.length,
+      { id: 50, windowId: 1, url: 'chrome://settings', title: 'Settings', active: false, status: 'complete', groupId: -1 },
+      { id: 51, windowId: 1, url: 'https://pinned.example/home', title: 'Pinned', active: false, status: 'complete', groupId: -1, pinned: true },
+      { id: 52, windowId: 1, url: 'https://qn.taobao.com/home.htm/SellManage/all', title: 'Idle Debuggable', active: true, status: 'complete', groupId: -1 },
+      { id: 53, windowId: 1, url: 'https://example.com/extra-idle', title: 'Extra Idle', active: false, status: 'complete', groupId: -1 },
+    );
+    Object.assign(chrome.windows, {
+      getAll: vi.fn(async () => [{ id: 1, type: 'normal', focused: false, state: 'normal' }]),
+    });
+    chrome.tabs.remove = vi.fn(async (id: number) => {
+      const idx = tabs.findIndex(t => t.id === id);
+      if (idx >= 0) tabs.splice(idx, 1);
+    });
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    const key = adapterKey('site:qn:empty-url');
+    mod.__test__.sessionOverrides.set(key, { tabPlacement: 'existing-window' });
+
+    const resolved = await mod.__test__.createOwnedTabLease(key, undefined);
+    expect(resolved.tabId).toBe(52);
+    expect(chrome.tabs.create).not.toHaveBeenCalled();
+    expect(mod.__test__.getSession(key)).toMatchObject({
+      preferredTabId: 52,
+      ownedTabIds: [52],
+      tabPlacement: 'existing-window',
+    });
+    // Pinned tab 51 and adopted tab 52 survive; extra idle tab 53 and chrome:// tab 50 handling respects protections.
+    expect(tabs.some(t => t.id === 51)).toBe(true);
+    expect(tabs.some(t => t.id === 52)).toBe(true);
+    expect(tabs.some(t => t.id === 53)).toBe(false);
+  });
+
+  it('keeps CDP attached across async beforeunload dialogs in closeExistingWindowTab and closeTabQuietly, detaching only after settle or on failure', async () => {
+    const { chrome, tabs } = createChromeMock();
+    const dialogListeners: Array<(source: { tabId?: number }, method: string, params: unknown) => Promise<void> | void> = [];
+    const updatedListeners: Array<(id: number, info: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => void> = [];
+    const removedListeners: Array<(tabId: number) => void> = [];
+
+    chrome.debugger.onEvent = {
+      addListener: vi.fn((fn) => { dialogListeners.push(fn); }),
+    };
+    chrome.tabs.onUpdated = {
+      addListener: vi.fn((fn) => { updatedListeners.push(fn); }),
+      removeListener: vi.fn((fn) => {
+        const idx = updatedListeners.indexOf(fn);
+        if (idx >= 0) updatedListeners.splice(idx, 1);
+      }),
+    };
+    chrome.tabs.onRemoved = {
+      addListener: vi.fn((fn) => { removedListeners.push(fn); }),
+      removeListener: vi.fn((fn) => {
+        const idx = removedListeners.indexOf(fn);
+        if (idx >= 0) removedListeners.splice(idx, 1);
+      }),
+    };
+
+    const order: string[] = [];
+    const attachedSet = new Set<number>();
+    chrome.debugger.attach = vi.fn(async (target: { tabId?: number }) => {
+      if (target.tabId !== undefined) attachedSet.add(target.tabId);
+      order.push(`attach:${target.tabId}`);
+    });
+    chrome.debugger.detach = vi.fn(async (target: { tabId?: number }) => {
+      // Ignore ensureAttached's pre-attach stale-session cleanup detach before attach.
+      if (target.tabId !== undefined && attachedSet.has(target.tabId)) {
+        attachedSet.delete(target.tabId);
+        order.push(`detach:${target.tabId}`);
+      }
+    });
+    chrome.debugger.sendCommand = vi.fn(async (target: { tabId?: number }, method: string, params?: unknown) => {
+      if (method === 'Page.handleJavaScriptDialog') {
+        order.push(`dialog-accepted:${target.tabId}:${(params as { accept?: boolean })?.accept}`);
+      }
+      return {};
+    });
+
+    // Part 1: closeExistingWindowTab on the last live http(s) tab falls back to about:blank
+    // and must NOT detach before async beforeunload dialog is accepted and about:blank settles.
+    tabs.splice(
+      0,
+      tabs.length,
+      { id: 60, windowId: 1, url: 'https://item.upload.taobao.com/sell/v2/publish.htm?itemId=1', title: 'Publish', active: true, status: 'complete', groupId: -1 },
+    );
+    chrome.tabs.update = vi.fn(async (tabId: number, updates: { url?: string; active?: boolean }) => {
+      const tab = tabs.find(t => t.id === tabId)!;
+      order.push(`update:${tabId}:${updates.url}`);
+      // Chrome resolves tabs.update before beforeunload fires and before navigation completes.
+      tab.status = 'loading';
+      setTimeout(async () => {
+        for (const listener of [...dialogListeners]) {
+          await listener({ tabId }, 'Page.javascriptDialogOpening', { type: 'beforeunload' });
+        }
+        if (updates.url !== undefined) tab.url = updates.url;
+        tab.status = 'complete';
+        order.push(`blank-settled:${tabId}`);
+        for (const listener of [...updatedListeners]) {
+          listener(tabId, { status: 'complete', url: tab.url }, tab as chrome.tabs.Tab);
+        }
+      }, 20);
+      return tab;
+    });
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    await mod.__test__.closeExistingWindowTab(60);
+
+    expect(order).toEqual([
+      'attach:60',
+      'update:60:about:blank',
+      'dialog-accepted:60:true',
+      'blank-settled:60',
+      'detach:60',
+    ]);
+
+    // Part 2: closeTabQuietly on a live http(s) tab keeps CDP attached across async beforeunload
+    // and does NOT call debugger.detach when removal succeeds (tabs.onRemoved cleans up).
+    order.length = 0;
+    tabs.splice(
+      0,
+      tabs.length,
+      { id: 61, windowId: 1, url: 'https://qn.taobao.com/home.htm/SellManage/all', title: 'Keep', active: true, status: 'complete', groupId: -1 },
+      { id: 62, windowId: 1, url: 'https://item.upload.taobao.com/sell/v2/publish.htm?itemId=2', title: 'CloseMe', active: false, status: 'complete', groupId: -1 },
+    );
+    chrome.tabs.remove = vi.fn(async (tabId: number) => {
+      order.push(`remove:${tabId}`);
+      setTimeout(async () => {
+        for (const listener of [...dialogListeners]) {
+          await listener({ tabId }, 'Page.javascriptDialogOpening', { type: 'beforeunload' });
+        }
+        const idx = tabs.findIndex(t => t.id === tabId);
+        if (idx >= 0) tabs.splice(idx, 1);
+        order.push(`removed-event:${tabId}`);
+        for (const listener of [...removedListeners]) {
+          await listener(tabId);
+        }
+      }, 20);
+    });
+
+    await mod.__test__.closeTabQuietly(62);
+    expect(order).toEqual([
+      'attach:62',
+      'remove:62',
+      'dialog-accepted:62:true',
+      'removed-event:62',
+    ]);
+    // No post-attach detach was issued on tab 62; tabs.onRemoved handles cleanup.
+    expect(order).not.toContain('detach:62');
+
+    // Part 3: closeTabQuietly MUST detach when chrome.tabs.remove fails.
+    order.length = 0;
+    tabs.push({ id: 63, windowId: 1, url: 'https://item.upload.taobao.com/sell/v2/publish.htm?itemId=3', title: 'FailRemove', active: false, status: 'complete', groupId: -1 });
+    chrome.tabs.remove = vi.fn(async (tabId: number) => {
+      order.push(`remove-fail:${tabId}`);
+      throw new Error('Tabs cannot be edited right now');
+    });
+
+    await expect(mod.__test__.closeTabQuietly(63)).rejects.toThrow('Tabs cannot be edited right now');
+    expect(order).toEqual([
+      'attach:63',
+      'remove-fail:63',
+      'detach:63',
+    ]);
+
+    // Part 4: discarded tabs skip CDP attach before removal.
+    order.length = 0;
+    tabs.push({ id: 64, windowId: 1, url: 'https://item.upload.taobao.com/sell/v2/publish.htm?itemId=4', title: 'Discarded', active: false, status: 'complete', discarded: true, groupId: -1 });
+    chrome.tabs.remove = vi.fn(async (tabId: number) => {
+      order.push(`remove:${tabId}`);
+      const idx = tabs.findIndex(t => t.id === tabId);
+      if (idx >= 0) tabs.splice(idx, 1);
+    });
+    await mod.__test__.closeTabQuietly(64);
+    expect(order).toEqual(['remove:64']);
+
+    // Part 5: if a live http(s) tab still survives after chrome.tabs.remove resolves
+    // (e.g. close canceled) and the settle timeout elapses, closeTabQuietly detaches CDP.
+    order.length = 0;
+    tabs.push({ id: 65, windowId: 1, url: 'https://item.upload.taobao.com/sell/v2/publish.htm?itemId=5', title: 'Surviving', active: false, status: 'complete', groupId: -1 });
+    chrome.tabs.remove = vi.fn(async (tabId: number) => {
+      order.push(`remove-noop:${tabId}`);
+    });
+    vi.useFakeTimers();
+    try {
+      const pendingClose = mod.__test__.closeTabQuietly(65);
+      await vi.advanceTimersByTimeAsync(2500);
+      await pendingClose;
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(order).toEqual([
+      'attach:65',
+      'remove-noop:65',
+      'detach:65',
+    ]);
   });
 });
