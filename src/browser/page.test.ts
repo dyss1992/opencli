@@ -141,19 +141,44 @@ describe('Page network capture compatibility', () => {
   });
 
   it('treats unknown network-capture-start as unsupported and memoizes it', async () => {
-    sendCommandMock.mockRejectedValueOnce(new Error('Unknown action: network-capture-start'));
+    sendCommandFullMock.mockRejectedValueOnce(new Error('Unknown action: network-capture-start'));
 
     const page = new Page('notebooklm', undefined, undefined, undefined, 'adapter');
 
     await expect(page.startNetworkCapture()).resolves.toBe(false);
     await expect(page.startNetworkCapture()).resolves.toBe(false);
 
-    expect(sendCommandMock).toHaveBeenCalledTimes(1);
+    expect(sendCommandFullMock).toHaveBeenCalledTimes(1);
     expect(warnMock).toHaveBeenCalledTimes(1);
     expect(warnMock).toHaveBeenCalledWith(expect.stringContaining('does not support network capture'));
-    expect(sendCommandMock).toHaveBeenCalledWith('network-capture-start', expect.objectContaining({
+    expect(sendCommandFullMock).toHaveBeenCalledWith('network-capture-start', expect.objectContaining({
       session: 'notebooklm',
       surface: 'adapter',
+    }));
+  });
+
+  it('binds active page identity from network-capture-start so subsequent goto and read target the same tab', async () => {
+    sendCommandFullMock
+      .mockResolvedValueOnce({ page: 'target-capture-1', data: { started: true } })
+      .mockResolvedValueOnce({ page: 'target-capture-1', data: { title: 'Item', url: 'https://www.goofish.com/item?id=123', timedOut: false } });
+    sendCommandMock
+      .mockResolvedValueOnce(null) // stealth + settle exec inside goto
+      .mockResolvedValueOnce([{ url: 'https://h5api.m.goofish.com/h5/mtop.taobao.idle.pc.detail/1.0/' }]);
+
+    const page = new Page('site:goofish:ephemeral-1', undefined, undefined, 'background', 'adapter', 'ephemeral', undefined, 'existing-window');
+
+    await expect(page.startNetworkCapture('/h5/mtop.taobao.idle.pc.detail/1.0/')).resolves.toBe(true);
+    expect(page.getActivePage()).toBe('target-capture-1');
+
+    await page.goto('https://www.goofish.com/item?id=123', { waitUntil: 'none' });
+    await expect(page.readNetworkCapture()).resolves.toHaveLength(1);
+
+    expect(sendCommandFullMock).toHaveBeenNthCalledWith(2, 'navigate', expect.objectContaining({
+      url: 'https://www.goofish.com/item?id=123',
+      page: 'target-capture-1',
+    }));
+    expect(sendCommandMock).toHaveBeenLastCalledWith('network-capture-read', expect.objectContaining({
+      page: 'target-capture-1',
     }));
   });
 
@@ -184,19 +209,18 @@ describe('Page network capture compatibility', () => {
   });
 
   it('rethrows unrelated network capture failures', async () => {
-    sendCommandMock.mockRejectedValueOnce(new Error('Extension disconnected'));
+    sendCommandFullMock.mockRejectedValueOnce(new Error('Extension disconnected'));
 
     const page = new Page('notebooklm', undefined, undefined, undefined, 'adapter');
 
     await expect(page.startNetworkCapture()).rejects.toThrow('Extension disconnected');
-    expect(sendCommandMock).toHaveBeenCalledTimes(1);
+    expect(sendCommandFullMock).toHaveBeenCalledTimes(1);
     expect(warnMock).not.toHaveBeenCalled();
   });
 
   it('warns only once even if both start and read hit the compatibility fallback', async () => {
-    sendCommandMock
-      .mockRejectedValueOnce(new Error('Unknown action: network-capture-start'))
-      .mockRejectedValueOnce(new Error('Unknown action: network-capture-read'));
+    sendCommandFullMock.mockRejectedValueOnce(new Error('Unknown action: network-capture-start'));
+    sendCommandMock.mockRejectedValueOnce(new Error('Unknown action: network-capture-read'));
 
     const page = new Page('notebooklm', undefined, undefined, undefined, 'adapter');
 
