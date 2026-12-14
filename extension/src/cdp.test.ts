@@ -718,6 +718,93 @@ describe('cdp network capture correctness', () => {
     expect(completed[0].captureComplete).toBe(true);
     expect(await mod.readNetworkCapture(1, true)).toEqual([]);
   });
+
+  it('caps buffered network capture entries during long-running sessions and keeps index mapping consistent', async () => {
+    const mock = createNetworkMock();
+    mock.chrome.debugger.sendCommand = vi.fn(async (_target: unknown, method: string, params?: { expression?: string; requestId?: string }) => {
+      if (method === 'Network.getResponseBody') return { body: `body:${params?.requestId}` };
+      return {};
+    });
+    vi.stubGlobal('chrome', mock.chrome);
+    const mod = await import('./cdp');
+    mod.registerListeners();
+    await mod.startNetworkCapture(1, 'api.example');
+
+    const total = mod.CDP_MAX_NETWORK_CAPTURE_ENTRIES + 40;
+    for (let i = 0; i < total; i++) {
+      await mock.fire('Network.requestWillBeSent', {
+        requestId: `req-${i}`,
+        request: { url: `https://api.example/item/${i}`, method: 'GET' },
+      });
+    }
+
+    // Response events for an evicted early request are ignored cleanly; surviving requests still populate.
+    await mock.fire('Network.responseReceived', { requestId: 'req-0', response: { status: 200 } });
+    await mock.fire('Network.loadingFinished', { requestId: 'req-0' });
+
+    const lastId = `req-${total - 1}`;
+    await mock.fire('Network.responseReceived', { requestId: lastId, response: { status: 201 } });
+    await mock.fire('Network.loadingFinished', { requestId: lastId });
+
+    const entries = await mod.readNetworkCapture(1);
+    expect(entries).toHaveLength(mod.CDP_MAX_NETWORK_CAPTURE_ENTRIES);
+    expect(entries[0].requestId).toBe('req-40');
+    expect(entries[entries.length - 1]).toMatchObject({
+      requestId: lastId,
+      responseStatus: 201,
+      responsePreview: `body:${lastId}`,
+    });
+  });
+
+  it('auto-expires idle network captures after TTL, refreshes on read, and supports explicit stop', async () => {
+    vi.useFakeTimers();
+    try {
+      const mock = createNetworkMock();
+      const sendCommandSpy = vi.fn(async (_target: unknown, method: string, params?: { expression?: string }) => {
+        if (method === 'Runtime.evaluate' && params?.expression === '1') return { result: { value: '1' } };
+        return {};
+      });
+      mock.chrome.debugger.sendCommand = sendCommandSpy;
+      vi.stubGlobal('chrome', mock.chrome);
+
+      const mod = await import('./cdp');
+      mod.registerListeners();
+      await mod.startNetworkCapture(1, 'api.example');
+      expect(mod.hasActiveNetworkCapture(1)).toBe(true);
+      expect(mod.hasAnyActiveNetworkCapture()).toBe(true);
+
+      // Reading before TTL refreshes the activity window.
+      await vi.advanceTimersByTimeAsync(mod.CDP_NETWORK_CAPTURE_IDLE_TTL_MS - 30_000);
+      expect(mod.hasActiveNetworkCapture(1)).toBe(true);
+      await mod.readNetworkCapture(1, true);
+
+      await vi.advanceTimersByTimeAsync(mod.CDP_NETWORK_CAPTURE_IDLE_TTL_MS - 30_000);
+      expect(mod.hasActiveNetworkCapture(1)).toBe(true);
+      expect(mod.hasAnyActiveNetworkCapture()).toBe(true);
+
+      // Crossing TTL without activity auto-expires the capture and disables Network domain.
+      await vi.advanceTimersByTimeAsync(mod.CDP_NETWORK_CAPTURE_IDLE_TTL_MS + 1_000);
+      expect(mod.hasActiveNetworkCapture(1)).toBe(false);
+      expect(mod.hasAnyActiveNetworkCapture()).toBe(false);
+      expect(sendCommandSpy).toHaveBeenCalledWith({ tabId: 1 }, 'Network.disable');
+
+      // Requests arriving after expiry must not accumulate.
+      await mock.fire('Network.requestWillBeSent', {
+        requestId: 'after-expiry',
+        request: { url: 'https://api.example/late', method: 'GET' },
+      });
+      expect(await mod.readNetworkCapture(1)).toEqual([]);
+
+      // Explicit stopNetworkCapture also clears active capture immediately.
+      await mod.startNetworkCapture(1, 'api.example');
+      expect(mod.hasActiveNetworkCapture(1)).toBe(true);
+      mod.stopNetworkCapture(1);
+      expect(mod.hasActiveNetworkCapture(1)).toBe(false);
+      expect(mod.hasAnyActiveNetworkCapture()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('cdp evaluateInFrame stale context fallback', () => {

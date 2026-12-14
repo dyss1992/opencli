@@ -400,7 +400,7 @@ const activeCommandCounts = new Map<string, number>();
 
 const selfReloader = createExtensionReloader({
   ready: () => workerReady,
-  isIdle: () => [...activeCommandCounts.values()].every(count => count === 0),
+  isIdle: () => isExtensionIdleForReload(),
   reload: () => chrome.runtime.reload(),
   schedule: (callback, delayMs) => setTimeout(callback, delayMs),
 });
@@ -1389,42 +1389,29 @@ function hasActiveNetworkCapture(tabId: number): boolean {
   return typeof fn === 'function' ? fn(tabId) : false;
 }
 
-function isSessionBusyForPeer(leaseKey: string, session: TargetLease): boolean {
-  if (!session.owned) return true;
-  if ((activeCommandCounts.get(leaseKey) ?? 0) > 0) return true;
-  // Ephemeral adapter sessions live only for a single CLI invocation until
-  // explicit releaseLease or idle timeout. Between sequential RPCs (such as
-  // startNetworkCapture -> goto -> readNetworkCapture polling loops),
-  // activeCommandCounts drops to 0, so peer sessions must still treat them
-  // as busy rather than stealing or sweeping their owned tabs.
-  if (session.lifecycle === 'ephemeral') return true;
-  if (session.preferredTabId !== null && hasActiveNetworkCapture(session.preferredTabId)) return true;
-  for (const id of session.ownedTabIds ?? []) {
-    if (hasActiveNetworkCapture(id)) return true;
+function hasAnyActiveNetworkCapture(): boolean {
+  const anyFn = (executor as { hasAnyActiveNetworkCapture?: () => boolean }).hasAnyActiveNetworkCapture;
+  if (typeof anyFn === 'function' && anyFn()) return true;
+  for (const session of automationSessions.values()) {
+    if (session.preferredTabId !== null && hasActiveNetworkCapture(session.preferredTabId)) return true;
+    for (const id of session.ownedTabIds ?? []) {
+      if (hasActiveNetworkCapture(id)) return true;
+    }
   }
   return false;
 }
 
-function removeTabFromIdleSessions(tabId: number, keepLeaseKey: string): void {
-  for (const [otherKey, otherSession] of automationSessions.entries()) {
-    if (otherKey === keepLeaseKey) continue;
-    if (isSessionBusyForPeer(otherKey, otherSession)) continue;
-    const matchesPreferred = otherSession.preferredTabId === tabId;
-    const matchesOwned = otherSession.ownedTabIds?.includes(tabId) === true;
-    if (!matchesPreferred && !matchesOwned) continue;
-    const remainingIds = (otherSession.ownedTabIds ?? []).filter(id => id !== tabId);
-    if (remainingIds.length === 0 && (matchesPreferred || otherSession.preferredTabId === null)) {
-      if (otherSession.idleTimer) clearTimeout(otherSession.idleTimer);
-      automationSessions.delete(otherKey);
-      sessionOverrides.delete(otherKey);
-      scheduleIdleAlarm(otherKey, IDLE_TIMEOUT_NONE);
-    } else {
-      otherSession.ownedTabIds = remainingIds;
-      if (matchesPreferred) {
-        otherSession.preferredTabId = remainingIds[0] ?? null;
-      }
-    }
+function isExtensionIdleForReload(): boolean {
+  if (![...activeCommandCounts.values()].every(count => count === 0)) return false;
+  if (closingLeases.size > 0 || closingTabs.size > 0) return false;
+  if (hasAnyActiveNetworkCapture()) return false;
+  // Ephemeral adapter sessions live for a single CLI invocation until releaseLease
+  // or idle timeout; between sequential RPCs (e.g. capture-start -> goto -> read),
+  // activeCommandCounts drops to 0 while the task is still mid-flight.
+  for (const session of automationSessions.values()) {
+    if (session.lifecycle === 'ephemeral') return false;
   }
+  return true;
 }
 
 async function isTabBlankPage(tabId: number | null): Promise<boolean> {
@@ -1437,17 +1424,17 @@ async function isTabBlankPage(tabId: number | null): Promise<boolean> {
   }
 }
 
-function collectOtherSessionTabSets(leaseKey: string): { occupiedTabIds: Set<number>; idleOwnedTabIds: Set<number> } {
+function collectOtherSessionTabSets(leaseKey: string): { occupiedTabIds: Set<number> } {
   const occupiedTabIds = new Set<number>(closingTabs);
-  const idleOwnedTabIds = new Set<number>();
   for (const [otherKey, otherSession] of automationSessions.entries()) {
     if (otherKey === leaseKey) continue;
-    const isBusy = isSessionBusyForPeer(otherKey, otherSession);
-    const targetSet = isBusy ? occupiedTabIds : idleOwnedTabIds;
-    if (otherSession.preferredTabId !== null) targetSet.add(otherSession.preferredTabId);
-    for (const id of otherSession.ownedTabIds ?? []) targetSet.add(id);
+    // Any live lease in automationSessions (borrowed, ephemeral, or persistent)
+    // owns its tab(s) until explicitly released or closed; peer sessions must
+    // not adopt or sweep them between RPCs.
+    if (otherSession.preferredTabId !== null) occupiedTabIds.add(otherSession.preferredTabId);
+    for (const id of otherSession.ownedTabIds ?? []) occupiedTabIds.add(id);
   }
-  return { occupiedTabIds, idleOwnedTabIds };
+  return { occupiedTabIds };
 }
 
 async function sweepExtraIdleTabsInWindowUnlocked(
@@ -1469,7 +1456,6 @@ async function sweepExtraIdleTabsInWindowUnlocked(
     if (!liveTab || liveTab.pinned === true) continue;
     const { occupiedTabIds: liveOccupied } = collectOtherSessionTabSets(leaseKey);
     if (keepTabIds.has(dupId) || liveOccupied.has(dupId) || hasActiveNetworkCapture(dupId)) continue;
-    removeTabFromIdleSessions(dupId, leaseKey);
     await closeTabQuietly(dupId, liveTab).catch(() => {});
   }
 }
@@ -1485,7 +1471,7 @@ async function findAndAdoptExistingWindowTabUnlocked(leaseKey: string, targetUrl
   const normalTabs = allTabs.filter(t => t.id !== undefined && normalWindowIds.has(t.windowId));
   if (normalTabs.length === 0) return null;
 
-  const { occupiedTabIds, idleOwnedTabIds } = collectOtherSessionTabSets(leaseKey);
+  const { occupiedTabIds } = collectOtherSessionTabSets(leaseKey);
   const prevSession = automationSessions.get(leaseKey);
   const selfOwnedIds = new Set<number>(prevSession?.ownedTabIds ?? []);
   if (prevSession?.preferredTabId !== null && prevSession?.preferredTabId !== undefined) {
@@ -1511,17 +1497,12 @@ async function findAndAdoptExistingWindowTabUnlocked(leaseKey: string, targetUrl
     const aSafe = isSafeNavigationUrl(a.tab.url ?? '') ? 0 : 1;
     const bSafe = isSafeNavigationUrl(b.tab.url ?? '') ? 0 : 1;
     if (aSafe !== bSafe) return aSafe - bSafe;
-    const aIdleOwned = idleOwnedTabIds.has(a.tab.id!) ? 0 : 1;
-    const bIdleOwned = idleOwnedTabIds.has(b.tab.id!) ? 0 : 1;
-    if (aIdleOwned !== bIdleOwned) return aIdleOwned - bIdleOwned;
     return a.tab.id! - b.tab.id!;
   });
 
   const chosen = candidates[0];
   const chosenTab = chosen.tab;
   const chosenId = chosenTab.id!;
-
-  removeTabFromIdleSessions(chosenId, leaseKey);
 
   const prevBlankId = (
     prevSession?.preferredTabId !== null
@@ -1688,6 +1669,8 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
       sessionOverrides.delete(leaseKey);
       scheduleIdleAlarm(leaseKey, IDLE_TIMEOUT_NONE);
       console.log(`[opencli] Session ${session.session} detached from tab ${tabId} (tab closed)`);
+    } else if (session.ownedTabIds?.includes(tabId)) {
+      session.ownedTabIds = session.ownedTabIds.filter(id => id !== tabId);
     }
   }
   await persistRuntimeState();
@@ -2342,19 +2325,27 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
   // flows) keep a stale attach state across navigation and the next
   // Runtime.evaluate fails with "Inspected target navigated or closed".
   const releaseAfterNavigation = !hasArmedCaptureOnTab;
-  let sawLoading = !isSameUrl;
+  let reloadStarted = !isSameUrl;
   let completedDuringTrigger = false;
   let onUpdatedDone: (() => void) | null = null;
   const isNavigationDone = (url: string | undefined): boolean => {
     return isTargetUrl(url, targetUrl) || normalizeUrlForComparison(url) !== beforeNormalized;
   };
-  const navListener = (id: number, info: chrome.tabs.TabChangeInfo, updatedTab: chrome.tabs.Tab) => {
+  const navListener = (id: number, info: chrome.tabs.TabChangeInfo, updatedTab?: chrome.tabs.Tab) => {
     if (id !== tabId) return;
     if (info.status === 'loading') {
-      sawLoading = true;
+      reloadStarted = true;
       return;
     }
-    if (info.status === 'complete' && isNavigationDone(updatedTab.url ?? info.url)) {
+    const url = updatedTab?.url ?? info.url;
+    if (info.status === 'complete' && isNavigationDone(url)) {
+      // For a forced same-URL reload, ignore stale pre-reload 'complete' events
+      // for the same URL until this reload has observed 'loading' (or a
+      // redirect to a different URL proves the new navigation started).
+      if (!reloadStarted && normalizeUrlForComparison(url) === beforeNormalized) {
+        return;
+      }
+      reloadStarted = true;
       completedDuringTrigger = true;
       onUpdatedDone?.();
     }
@@ -2396,13 +2387,20 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
       onUpdatedDone = finish;
 
       // Also check if the tab already navigated (e.g. instant cache hit).
-      // For a forced same-URL reload, only trust tabs.get() after observing
-      // 'loading' so we do not resolve on the pre-reload 'complete' state.
+      // For a forced same-URL reload, only trust a same-URL 'complete' state
+      // after observing this reload start ('loading' or URL change).
       checkTimer = setTimeout(async () => {
-        if (!sawLoading) return;
         try {
           const currentTab = await chrome.tabs.get(tabId);
+          if (currentTab.status === 'loading') {
+            reloadStarted = true;
+            return;
+          }
           if (currentTab.status === 'complete' && isNavigationDone(currentTab.url)) {
+            if (!reloadStarted && normalizeUrlForComparison(currentTab.url) === beforeNormalized) {
+              return;
+            }
+            reloadStarted = true;
             finish();
           }
         } catch { /* tab gone */ }
@@ -2862,10 +2860,10 @@ async function releaseLeaseUnlocked(leaseKey: string, reason: string = 'released
 
   if (session.owned) {
     if (session.tabPlacement === 'existing-window') {
+      // Only clean up resources owned by this lease; never sweep other tabs in
+      // the shared window during release so concurrent peer sessions remain intact.
       const ownedIds = session.ownedTabIds ?? (session.preferredTabId !== null ? [session.preferredTabId] : []);
       const keepId = session.preferredTabId ?? ownedIds[0] ?? null;
-      const keepSet = new Set<number>(keepId !== null ? [keepId] : []);
-      await sweepExtraIdleTabsInWindowUnlocked(leaseKey, session.windowId, keepSet);
       const { occupiedTabIds } = collectOtherSessionTabSets(leaseKey);
       for (const ownedId of ownedIds) {
         if (occupiedTabIds.has(ownedId)) continue;
@@ -2886,7 +2884,7 @@ async function releaseLeaseUnlocked(leaseKey: string, reason: string = 'released
           identity.evictTab(ownedId);
         }
       }
-      console.log(`[opencli] Released existing-window tab lease(s) [${ownedIds.join(',')}] (converged to single tab=${keepId ?? 'none'}, session=${session.session}, surface=${session.surface}, ${reason})`);
+      console.log(`[opencli] Released existing-window tab lease(s) [${ownedIds.join(',')}] (reusable tab=${keepId ?? 'none'}, session=${session.session}, surface=${session.surface}, ${reason})`);
     } else {
     const tabId = session.preferredTabId;
     if (tabId !== null) {

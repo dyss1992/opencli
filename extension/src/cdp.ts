@@ -18,6 +18,8 @@ let frameTargetCleanupRegistered = false;
 // on the direct-CDP path. Keep in sync.
 const CDP_RESPONSE_BODY_CAPTURE_LIMIT = 8 * 1024 * 1024;
 const CDP_REQUEST_BODY_CAPTURE_LIMIT = 1 * 1024 * 1024;
+export const CDP_MAX_NETWORK_CAPTURE_ENTRIES = 500;
+export const CDP_NETWORK_CAPTURE_IDLE_TTL_MS = 5 * 60_000;
 
 type NetworkCaptureEntry = {
   kind: 'cdp';
@@ -45,6 +47,7 @@ type NetworkCaptureState = {
   patterns: string[];
   entries: NetworkCaptureEntry[];
   requestToIndex: Map<string, number>;
+  lastActivityAt: number;
 };
 
 export type DownloadWaitResult = {
@@ -172,7 +175,7 @@ export async function ensureAttached(tabId: number, aggressiveRetry: boolean = f
   // non-navigate command that triggers a re-attach (a stale-attach health-check
   // failure during SPA navigation or third-party debugger interference) leaves
   // network-capture-read returning [] even though requests fired.
-  const preservedNetworkCapture = networkCaptures.get(tabId);
+  const preservedNetworkCapture = getActiveNetworkCaptureState(tabId);
 
   for (let attempt = 1; attempt <= MAX_ATTACH_RETRIES; attempt++) {
     try {
@@ -767,12 +770,25 @@ function normalizeHeaders(headers: unknown): Record<string, string> {
   return out;
 }
 
+function getActiveNetworkCaptureState(tabId: number, now: number = Date.now()): NetworkCaptureState | undefined {
+  const state = networkCaptures.get(tabId);
+  if (!state) return undefined;
+  if (now - state.lastActivityAt >= CDP_NETWORK_CAPTURE_IDLE_TTL_MS) {
+    networkCaptures.delete(tabId);
+    if (attached.has(tabId)) {
+      void sendDebuggerCommand({ tabId }, 'Network.disable').catch(() => {});
+    }
+    return undefined;
+  }
+  return state;
+}
+
 function getOrCreateNetworkCaptureEntry(tabId: number, requestId: string, fallback?: {
   url?: string;
   method?: string;
   requestHeaders?: Record<string, string>;
 }): NetworkCaptureEntry | null {
-  const state = networkCaptures.get(tabId);
+  const state = getActiveNetworkCaptureState(tabId);
   if (!state) return null;
   const existingIndex = state.requestToIndex.get(requestId);
   if (existingIndex !== undefined) {
@@ -780,6 +796,14 @@ function getOrCreateNetworkCaptureEntry(tabId: number, requestId: string, fallba
   }
   const url = fallback?.url || '';
   if (!shouldCaptureUrl(url, state.patterns)) return null;
+  if (state.entries.length >= CDP_MAX_NETWORK_CAPTURE_ENTRIES) {
+    const overflow = state.entries.length - CDP_MAX_NETWORK_CAPTURE_ENTRIES + 1;
+    state.entries.splice(0, overflow);
+    state.requestToIndex.clear();
+    for (let i = 0; i < state.entries.length; i++) {
+      state.requestToIndex.set(state.entries[i].requestId, i);
+    }
+  }
   const entry: NetworkCaptureEntry = {
     kind: 'cdp',
     requestId,
@@ -803,12 +827,14 @@ export async function startNetworkCapture(
     patterns: normalizeCapturePatterns(pattern),
     entries: [],
     requestToIndex: new Map(),
+    lastActivityAt: Date.now(),
   });
 }
 
 export async function readNetworkCapture(tabId: number, retainIncomplete = false): Promise<NetworkCaptureEntry[]> {
-  const state = networkCaptures.get(tabId);
+  const state = getActiveNetworkCaptureState(tabId);
   if (!state) return [];
+  state.lastActivityAt = Date.now();
   // A request can be visible in the page before CDP finishes fetching its
   // response body. Return a snapshot, but retain unfinished entries so a
   // later read can observe the completed response instead of losing it.
@@ -832,8 +858,23 @@ export async function readNetworkCapture(tabId: number, retainIncomplete = false
   return entries;
 }
 
+export function stopNetworkCapture(tabId: number): void {
+  const existed = networkCaptures.delete(tabId);
+  if (existed && attached.has(tabId)) {
+    void sendDebuggerCommand({ tabId }, 'Network.disable').catch(() => {});
+  }
+}
+
 export function hasActiveNetworkCapture(tabId: number): boolean {
-  return networkCaptures.has(tabId);
+  return getActiveNetworkCaptureState(tabId) !== undefined;
+}
+
+export function hasAnyActiveNetworkCapture(): boolean {
+  const now = Date.now();
+  for (const tabId of [...networkCaptures.keys()]) {
+    if (getActiveNetworkCaptureState(tabId, now) !== undefined) return true;
+  }
+  return false;
 }
 
 function clearFrameTargetsForTab(tabId: number): void {
@@ -892,7 +933,7 @@ export function registerListeners(): void {
       await sendDebuggerCommand({ tabId }, 'Page.handleJavaScriptDialog', { accept: true }).catch(() => {});
       return;
     }
-    const state = networkCaptures.get(tabId);
+    const state = getActiveNetworkCaptureState(tabId);
     if (!state) return;
     const eventParams = params as Record<string, any> | undefined;
 
