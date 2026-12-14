@@ -288,10 +288,13 @@ export class Page extends CDPBasePage {
   async startNetworkCapture(pattern: string = ''): Promise<boolean> {
     if (this._networkCaptureUnsupported) return false;
     try {
-      await sendCommand('network-capture-start', {
+      const result = await sendCommandFull('network-capture-start', {
         pattern,
         ...this._cmdOpts(),
       });
+      if (result?.page) {
+        this._page = result.page;
+      }
       return true;
     } catch (err) {
       if (!isUnsupportedNetworkCaptureError(err)) throw err;

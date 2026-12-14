@@ -164,7 +164,10 @@ const frameTargetKeys = /* @__PURE__ */ new Map();
 let frameTargetCleanupRegistered = false;
 const CDP_RESPONSE_BODY_CAPTURE_LIMIT = 8 * 1024 * 1024;
 const CDP_REQUEST_BODY_CAPTURE_LIMIT = 1 * 1024 * 1024;
+const CDP_MAX_NETWORK_CAPTURE_ENTRIES = 500;
+const CDP_NETWORK_CAPTURE_IDLE_TTL_MS = 5 * 6e4;
 const networkCaptures = /* @__PURE__ */ new Map();
+let nextNetworkCaptureGeneration = 1;
 const CDP_COMMAND_TIMEOUT_MS = 6e4;
 const CDP_PROBE_TIMEOUT_MS = 2e3;
 async function sendDebuggerCommand(target, method, params, timeoutMs = CDP_COMMAND_TIMEOUT_MS) {
@@ -230,7 +233,7 @@ async function ensureAttached(tabId, aggressiveRetry = false) {
   const MAX_ATTACH_RETRIES = aggressiveRetry ? 5 : 2;
   const RETRY_DELAY_MS = aggressiveRetry ? 1500 : 500;
   let lastError = "";
-  const preservedNetworkCapture = networkCaptures.get(tabId);
+  const preservedNetworkCapture = getActiveNetworkCaptureState(tabId);
   for (let attempt = 1; attempt <= MAX_ATTACH_RETRIES; attempt++) {
     try {
       try {
@@ -267,6 +270,10 @@ async function ensureAttached(tabId, aggressiveRetry = false) {
     } catch {
     }
     console.warn(`[opencli] attach failed for tab ${tabId}: url=${finalUrl}, windowId=${finalWindowId}, error=${lastError}`);
+    if (preservedNetworkCapture && networkCaptures.get(tabId) === preservedNetworkCapture) {
+      clearNetworkCaptureExpiryTimer(preservedNetworkCapture);
+      networkCaptures.delete(tabId);
+    }
     const hint = lastError.includes("chrome-extension://") ? ". Tip: another Chrome extension may be interfering — try disabling other extensions" : "";
     throw new Error(`attach failed: ${lastError}${hint}`);
   }
@@ -280,10 +287,41 @@ async function ensureAttached(tabId, aggressiveRetry = false) {
   } catch {
   }
   if (preservedNetworkCapture) {
-    try {
-      await sendDebuggerCommand({ tabId }, "Network.enable");
-      networkCaptures.set(tabId, preservedNetworkCapture);
-    } catch {
+    clearNetworkCaptureExpiryTimer(preservedNetworkCapture);
+    const currentBeforeEnable = networkCaptures.get(tabId);
+    if (!currentBeforeEnable || currentBeforeEnable === preservedNetworkCapture) {
+      if (Date.now() - preservedNetworkCapture.lastActivityAt >= CDP_NETWORK_CAPTURE_IDLE_TTL_MS) {
+        if (currentBeforeEnable === preservedNetworkCapture) {
+          networkCaptures.delete(tabId);
+        }
+      } else {
+        try {
+          await sendDebuggerCommand({ tabId }, "Network.enable");
+          const currentAfterEnable = networkCaptures.get(tabId);
+          if (!currentAfterEnable || currentAfterEnable === preservedNetworkCapture) {
+            const afterNow = Date.now();
+            if (afterNow - preservedNetworkCapture.lastActivityAt >= CDP_NETWORK_CAPTURE_IDLE_TTL_MS) {
+              if (currentAfterEnable === preservedNetworkCapture) {
+                networkCaptures.delete(tabId);
+              }
+              if (attached.has(tabId)) {
+                void sendDebuggerCommand({ tabId }, "Network.disable").catch(() => {
+                });
+              }
+            } else {
+              if (!currentAfterEnable) {
+                networkCaptures.set(tabId, preservedNetworkCapture);
+              }
+              scheduleNetworkCaptureExpiry(tabId, preservedNetworkCapture, afterNow);
+            }
+          }
+        } catch {
+          clearNetworkCaptureExpiryTimer(preservedNetworkCapture);
+          if (networkCaptures.get(tabId) === preservedNetworkCapture) {
+            networkCaptures.delete(tabId);
+          }
+        }
+      }
     }
   }
 }
@@ -659,8 +697,50 @@ function normalizeHeaders(headers) {
   }
   return out;
 }
-function getOrCreateNetworkCaptureEntry(tabId, requestId, fallback) {
+function clearNetworkCaptureExpiryTimer(state) {
+  if (state?.expiryTimer !== null && state?.expiryTimer !== void 0) {
+    clearTimeout(state.expiryTimer);
+    state.expiryTimer = null;
+  }
+}
+function deleteNetworkCaptureState(tabId, options) {
   const state = networkCaptures.get(tabId);
+  if (!state) return false;
+  clearNetworkCaptureExpiryTimer(state);
+  networkCaptures.delete(tabId);
+  if (options?.disableNetwork && attached.has(tabId)) {
+    void sendDebuggerCommand({ tabId }, "Network.disable").catch(() => {
+    });
+  }
+  return true;
+}
+function scheduleNetworkCaptureExpiry(tabId, state, now = Date.now()) {
+  clearNetworkCaptureExpiryTimer(state);
+  const remainingMs = Math.max(0, CDP_NETWORK_CAPTURE_IDLE_TTL_MS - (now - state.lastActivityAt));
+  const expectedGeneration = state.generation;
+  state.expiryTimer = setTimeout(() => {
+    state.expiryTimer = null;
+    const current = networkCaptures.get(tabId);
+    if (!current || current !== state || current.generation !== expectedGeneration) return;
+    const elapsed = Date.now() - current.lastActivityAt;
+    if (elapsed < CDP_NETWORK_CAPTURE_IDLE_TTL_MS) {
+      scheduleNetworkCaptureExpiry(tabId, current);
+      return;
+    }
+    deleteNetworkCaptureState(tabId, { disableNetwork: true });
+  }, remainingMs);
+}
+function getActiveNetworkCaptureState(tabId, now = Date.now()) {
+  const state = networkCaptures.get(tabId);
+  if (!state) return void 0;
+  if (now - state.lastActivityAt >= CDP_NETWORK_CAPTURE_IDLE_TTL_MS) {
+    deleteNetworkCaptureState(tabId, { disableNetwork: true });
+    return void 0;
+  }
+  return state;
+}
+function getOrCreateNetworkCaptureEntry(tabId, requestId, fallback) {
+  const state = getActiveNetworkCaptureState(tabId);
   if (!state) return null;
   const existingIndex = state.requestToIndex.get(requestId);
   if (existingIndex !== void 0) {
@@ -668,6 +748,14 @@ function getOrCreateNetworkCaptureEntry(tabId, requestId, fallback) {
   }
   const url = fallback?.url || "";
   if (!shouldCaptureUrl(url, state.patterns)) return null;
+  if (state.entries.length >= CDP_MAX_NETWORK_CAPTURE_ENTRIES) {
+    const overflow = state.entries.length - CDP_MAX_NETWORK_CAPTURE_ENTRIES + 1;
+    state.entries.splice(0, overflow);
+    state.requestToIndex.clear();
+    for (let i = 0; i < state.entries.length; i++) {
+      state.requestToIndex.set(state.entries[i].requestId, i);
+    }
+  }
   const entry = {
     kind: "cdp",
     requestId,
@@ -682,16 +770,35 @@ function getOrCreateNetworkCaptureEntry(tabId, requestId, fallback) {
 }
 async function startNetworkCapture(tabId, pattern) {
   await ensureAttached(tabId);
-  await sendDebuggerCommand({ tabId }, "Network.enable");
-  networkCaptures.set(tabId, {
+  const previousState = networkCaptures.get(tabId);
+  clearNetworkCaptureExpiryTimer(previousState);
+  try {
+    await sendDebuggerCommand({ tabId }, "Network.enable");
+  } catch (err) {
+    if (previousState && networkCaptures.get(tabId) === previousState) {
+      scheduleNetworkCaptureExpiry(tabId, previousState);
+    }
+    throw err;
+  }
+  const now = Date.now();
+  clearNetworkCaptureExpiryTimer(networkCaptures.get(tabId));
+  const state = {
+    generation: nextNetworkCaptureGeneration++,
     patterns: normalizeCapturePatterns(pattern),
     entries: [],
-    requestToIndex: /* @__PURE__ */ new Map()
-  });
+    requestToIndex: /* @__PURE__ */ new Map(),
+    lastActivityAt: now,
+    expiryTimer: null
+  };
+  networkCaptures.set(tabId, state);
+  scheduleNetworkCaptureExpiry(tabId, state, now);
 }
 async function readNetworkCapture(tabId, retainIncomplete = false) {
-  const state = networkCaptures.get(tabId);
+  const now = Date.now();
+  const state = getActiveNetworkCaptureState(tabId, now);
   if (!state) return [];
+  state.lastActivityAt = now;
+  scheduleNetworkCaptureExpiry(tabId, state, now);
   const entries = state.entries.map((entry) => ({ ...entry }));
   if (!retainIncomplete) {
     state.entries = [];
@@ -711,8 +818,15 @@ async function readNetworkCapture(tabId, retainIncomplete = false) {
   state.requestToIndex = pendingMap;
   return entries;
 }
-function hasActiveNetworkCapture(tabId) {
-  return networkCaptures.has(tabId);
+function hasActiveNetworkCapture$1(tabId) {
+  return getActiveNetworkCaptureState(tabId) !== void 0;
+}
+function hasAnyActiveNetworkCapture$1() {
+  const now = Date.now();
+  for (const tabId of [...networkCaptures.keys()]) {
+    if (getActiveNetworkCaptureState(tabId, now) !== void 0) return true;
+  }
+  return false;
 }
 function clearFrameTargetsForTab(tabId) {
   for (const [key, targetId] of [...frameTargets.entries()]) {
@@ -725,9 +839,9 @@ function clearFrameTargetsForTab(tabId) {
 }
 async function detach(tabId) {
   clearFrameTargetsForTab(tabId);
+  deleteNetworkCaptureState(tabId);
   if (!attached.has(tabId)) return;
   attached.delete(tabId);
-  networkCaptures.delete(tabId);
   tabFrameContexts.delete(tabId);
   try {
     await chrome.debugger.detach({ tabId });
@@ -737,14 +851,14 @@ async function detach(tabId) {
 function registerListeners() {
   chrome.tabs.onRemoved.addListener((tabId) => {
     attached.delete(tabId);
-    networkCaptures.delete(tabId);
+    deleteNetworkCaptureState(tabId);
     tabFrameContexts.delete(tabId);
     clearFrameTargetsForTab(tabId);
   });
   chrome.debugger.onDetach.addListener((source) => {
     if (source.tabId) {
       attached.delete(source.tabId);
-      networkCaptures.delete(source.tabId);
+      deleteNetworkCaptureState(source.tabId);
       tabFrameContexts.delete(source.tabId);
       clearFrameTargetsForTab(source.tabId);
       return;
@@ -768,7 +882,7 @@ function registerListeners() {
       });
       return;
     }
-    const state = networkCaptures.get(tabId);
+    const state = getActiveNetworkCaptureState(tabId);
     if (!state) return;
     const eventParams = params;
     if (method === "Network.requestWillBeSent") {
@@ -1211,7 +1325,7 @@ function setSessionOverride(key, patch) {
 const activeCommandCounts = /* @__PURE__ */ new Map();
 const selfReloader = createExtensionReloader({
   ready: () => workerReady,
-  isIdle: () => [...activeCommandCounts.values()].every((count) => count === 0),
+  isIdle: () => isExtensionIdleForReload(),
   reload: () => chrome.runtime.reload(),
   schedule: (callback, delayMs) => setTimeout(callback, delayMs)
 });
@@ -1977,26 +2091,29 @@ function scoreExistingTabMatch(tabUrlStr, targetUrlStr) {
   }
   return 1;
 }
-function removeTabFromIdleSessions(tabId, keepLeaseKey) {
-  for (const [otherKey, otherSession] of automationSessions.entries()) {
-    if (otherKey === keepLeaseKey) continue;
-    if ((activeCommandCounts.get(otherKey) ?? 0) > 0 || !otherSession.owned) continue;
-    const matchesPreferred = otherSession.preferredTabId === tabId;
-    const matchesOwned = otherSession.ownedTabIds?.includes(tabId) === true;
-    if (!matchesPreferred && !matchesOwned) continue;
-    const remainingIds = (otherSession.ownedTabIds ?? []).filter((id) => id !== tabId);
-    if (remainingIds.length === 0 && (matchesPreferred || otherSession.preferredTabId === null)) {
-      if (otherSession.idleTimer) clearTimeout(otherSession.idleTimer);
-      automationSessions.delete(otherKey);
-      sessionOverrides.delete(otherKey);
-      scheduleIdleAlarm(otherKey, IDLE_TIMEOUT_NONE);
-    } else {
-      otherSession.ownedTabIds = remainingIds;
-      if (matchesPreferred) {
-        otherSession.preferredTabId = remainingIds[0] ?? null;
-      }
+function hasActiveNetworkCapture(tabId) {
+  const fn = hasActiveNetworkCapture$1;
+  return typeof fn === "function" ? fn(tabId) : false;
+}
+function hasAnyActiveNetworkCapture() {
+  const anyFn = hasAnyActiveNetworkCapture$1;
+  if (typeof anyFn === "function" && anyFn()) return true;
+  for (const session of automationSessions.values()) {
+    if (session.preferredTabId !== null && hasActiveNetworkCapture(session.preferredTabId)) return true;
+    for (const id of session.ownedTabIds ?? []) {
+      if (hasActiveNetworkCapture(id)) return true;
     }
   }
+  return false;
+}
+function isExtensionIdleForReload() {
+  if (![...activeCommandCounts.values()].every((count) => count === 0)) return false;
+  if (closingLeases.size > 0 || closingTabs.size > 0) return false;
+  if (hasAnyActiveNetworkCapture()) return false;
+  for (const session of automationSessions.values()) {
+    if (session.lifecycle === "ephemeral") return false;
+  }
+  return true;
 }
 async function isTabBlankPage(tabId) {
   if (tabId === null) return false;
@@ -2009,15 +2126,12 @@ async function isTabBlankPage(tabId) {
 }
 function collectOtherSessionTabSets(leaseKey) {
   const occupiedTabIds = new Set(closingTabs);
-  const idleOwnedTabIds = /* @__PURE__ */ new Set();
   for (const [otherKey, otherSession] of automationSessions.entries()) {
     if (otherKey === leaseKey) continue;
-    const isBusy = !otherSession.owned || (activeCommandCounts.get(otherKey) ?? 0) > 0;
-    const targetSet = isBusy ? occupiedTabIds : idleOwnedTabIds;
-    if (otherSession.preferredTabId !== null) targetSet.add(otherSession.preferredTabId);
-    for (const id of otherSession.ownedTabIds ?? []) targetSet.add(id);
+    if (otherSession.preferredTabId !== null) occupiedTabIds.add(otherSession.preferredTabId);
+    for (const id of otherSession.ownedTabIds ?? []) occupiedTabIds.add(id);
   }
-  return { occupiedTabIds, idleOwnedTabIds };
+  return { occupiedTabIds };
 }
 async function sweepExtraIdleTabsInWindowUnlocked(leaseKey, windowId, keepTabIds, knownWindowTabs) {
   const windowTabs = knownWindowTabs ?? await chrome.tabs.query({ windowId }).catch(() => []);
@@ -2026,14 +2140,13 @@ async function sweepExtraIdleTabsInWindowUnlocked(leaseKey, windowId, keepTabIds
   const protectedIds = /* @__PURE__ */ new Set([...keepTabIds, ...occupiedTabIds]);
   for (const tab of windowTabs) {
     const dupId = tab.id;
-    if (dupId === void 0 || tab.pinned === true || protectedIds.has(dupId)) continue;
+    if (dupId === void 0 || tab.pinned === true || protectedIds.has(dupId) || hasActiveNetworkCapture(dupId)) continue;
     const liveSiblings = await chrome.tabs.query({ windowId }).catch(() => []);
     if (liveSiblings.length <= 1 || !liveSiblings.some((other) => other.id !== dupId)) break;
     const liveTab = liveSiblings.find((t) => t.id === dupId);
     if (!liveTab || liveTab.pinned === true) continue;
     const { occupiedTabIds: liveOccupied } = collectOtherSessionTabSets(leaseKey);
-    if (keepTabIds.has(dupId) || liveOccupied.has(dupId)) continue;
-    removeTabFromIdleSessions(dupId, leaseKey);
+    if (keepTabIds.has(dupId) || liveOccupied.has(dupId) || hasActiveNetworkCapture(dupId)) continue;
     await closeTabQuietly(dupId, liveTab).catch(() => {
     });
   }
@@ -2047,8 +2160,13 @@ async function findAndAdoptExistingWindowTabUnlocked(leaseKey, targetUrl) {
   const allTabs = await chrome.tabs.query({});
   const normalTabs = allTabs.filter((t) => t.id !== void 0 && normalWindowIds.has(t.windowId));
   if (normalTabs.length === 0) return null;
-  const { occupiedTabIds, idleOwnedTabIds } = collectOtherSessionTabSets(leaseKey);
-  const candidates = normalTabs.filter((tab) => tab.id !== void 0 && tab.pinned !== true && !occupiedTabIds.has(tab.id)).filter((tab) => targetUrl !== void 0 || isDebuggableUrl(tab.url)).map((tab) => ({ tab, score: targetUrl ? scoreExistingTabMatch(tab.url, targetUrl) : 0 }));
+  const { occupiedTabIds } = collectOtherSessionTabSets(leaseKey);
+  const prevSession = automationSessions.get(leaseKey);
+  const selfOwnedIds = new Set(prevSession?.ownedTabIds ?? []);
+  if (prevSession?.preferredTabId !== null && prevSession?.preferredTabId !== void 0) {
+    selfOwnedIds.add(prevSession.preferredTabId);
+  }
+  const candidates = normalTabs.filter((tab) => tab.id !== void 0 && tab.pinned !== true && !occupiedTabIds.has(tab.id)).filter((tab) => !hasActiveNetworkCapture(tab.id) || selfOwnedIds.has(tab.id)).filter((tab) => targetUrl !== void 0 || isDebuggableUrl(tab.url)).map((tab) => ({ tab, score: targetUrl ? scoreExistingTabMatch(tab.url, targetUrl) : 0 }));
   if (candidates.length === 0) return null;
   candidates.sort((a, b) => {
     if (b.score !== a.score) return b.score - a.score;
@@ -2058,17 +2176,12 @@ async function findAndAdoptExistingWindowTabUnlocked(leaseKey, targetUrl) {
     const aSafe = isSafeNavigationUrl(a.tab.url ?? "") ? 0 : 1;
     const bSafe = isSafeNavigationUrl(b.tab.url ?? "") ? 0 : 1;
     if (aSafe !== bSafe) return aSafe - bSafe;
-    const aIdleOwned = idleOwnedTabIds.has(a.tab.id) ? 0 : 1;
-    const bIdleOwned = idleOwnedTabIds.has(b.tab.id) ? 0 : 1;
-    if (aIdleOwned !== bIdleOwned) return aIdleOwned - bIdleOwned;
     return a.tab.id - b.tab.id;
   });
   const chosen = candidates[0];
   const chosenTab = chosen.tab;
   const chosenId = chosenTab.id;
-  removeTabFromIdleSessions(chosenId, leaseKey);
-  const prevSession = automationSessions.get(leaseKey);
-  const prevBlankId = prevSession?.preferredTabId !== null && prevSession?.preferredTabId !== void 0 && prevSession.preferredTabId !== chosenId && await isTabBlankPage(prevSession.preferredTabId) ? prevSession.preferredTabId : null;
+  const prevBlankId = prevSession?.preferredTabId !== null && prevSession?.preferredTabId !== void 0 && prevSession.preferredTabId !== chosenId && !hasActiveNetworkCapture(prevSession.preferredTabId) && await isTabBlankPage(prevSession.preferredTabId) ? prevSession.preferredTabId : null;
   setLeaseSession(leaseKey, {
     session: getSessionFromKey(leaseKey),
     surface: getSurfaceFromKey(leaseKey),
@@ -2198,6 +2311,8 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
       sessionOverrides.delete(leaseKey);
       scheduleIdleAlarm(leaseKey, IDLE_TIMEOUT_NONE);
       console.log(`[opencli] Session ${session.session} detached from tab ${tabId} (tab closed)`);
+    } else if (session.ownedTabIds?.includes(tabId)) {
+      session.ownedTabIds = session.ownedTabIds.filter((id) => id !== tabId);
     }
   }
   await persistRuntimeState();
@@ -2659,7 +2774,8 @@ async function handleNavigate(cmd, leaseKey) {
   let resolved = null;
   if (cmdTabId === void 0 && getTabPlacement(leaseKey) === "existing-window") {
     const existing = automationSessions.get(leaseKey);
-    if (!existing || existing.preferredTabId === null || await isTabBlankPage(existing.preferredTabId)) {
+    const hasArmedCapture = existing?.preferredTabId !== null && existing?.preferredTabId !== void 0 && hasActiveNetworkCapture(existing.preferredTabId);
+    if (!hasArmedCapture && (!existing || existing.preferredTabId === null || await isTabBlankPage(existing.preferredTabId))) {
       resolved = await withLeaseMutation(() => findAndAdoptExistingWindowTabUnlocked(leaseKey, cmd.url));
     }
   }
@@ -2674,58 +2790,98 @@ async function handleNavigate(cmd, leaseKey) {
   }
   const beforeNormalized = normalizeUrlForComparison(beforeTab.url);
   const targetUrl = cmd.url;
-  if (beforeTab.status === "complete" && isTargetUrl(beforeTab.url, targetUrl)) {
+  const hasArmedCaptureOnTab = hasActiveNetworkCapture(tabId);
+  const isSameUrl = isTargetUrl(beforeTab.url, targetUrl);
+  const canSkipNavigation = isSameUrl && beforeTab.status === "complete" && !hasArmedCaptureOnTab;
+  const requireFreshSameUrlLoad = isSameUrl && hasArmedCaptureOnTab;
+  const canInferStartFromLoadingSnapshot = beforeTab.status === "complete" || beforeTab.status === "unloaded";
+  if (canSkipNavigation) {
     return pageScopedResult(cmd.id, tabId, { title: beforeTab.title, url: beforeTab.url, timedOut: false });
   }
   if (getTabPlacement(leaseKey) === "existing-window" && !beforeTab.discarded && beforeTab.status !== "unloaded" && isSafeNavigationUrl(beforeTab.url ?? "")) {
     await safeEnsureAttached(tabId);
   }
-  const releaseAfterNavigation = !hasActiveNetworkCapture(tabId);
+  const releaseAfterNavigation = !hasArmedCaptureOnTab;
+  let reloadStarted = !requireFreshSameUrlLoad;
+  let completedDuringTrigger = false;
+  let onUpdatedDone = null;
+  const isNavigationDone = (url) => {
+    return isTargetUrl(url, targetUrl) || normalizeUrlForComparison(url) !== beforeNormalized;
+  };
+  const navListener = (id, info, updatedTab) => {
+    if (id !== tabId) return;
+    if (info.status === "loading") {
+      reloadStarted = true;
+      return;
+    }
+    const url = updatedTab?.url ?? info.url;
+    if (info.status === "complete" && isNavigationDone(url)) {
+      if (!reloadStarted && normalizeUrlForComparison(url) === beforeNormalized) {
+        return;
+      }
+      reloadStarted = true;
+      completedDuringTrigger = true;
+      onUpdatedDone?.();
+    }
+  };
+  chrome.tabs.onUpdated.addListener(navListener);
   try {
-    await chrome.tabs.update(tabId, { url: targetUrl });
+    const reloadTabs = chrome.tabs.reload;
+    if (requireFreshSameUrlLoad && typeof reloadTabs === "function") {
+      await reloadTabs(tabId);
+    } else {
+      await chrome.tabs.update(tabId, { url: targetUrl });
+    }
   } catch (err) {
+    chrome.tabs.onUpdated.removeListener(navListener);
     if (releaseAfterNavigation) await detach(tabId).catch(() => {
     });
     throw err;
   }
   let timedOut = false;
-  await new Promise((resolve) => {
-    let settled = false;
-    let checkTimer = null;
-    let timeoutTimer = null;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      chrome.tabs.onUpdated.removeListener(listener);
-      if (checkTimer) clearTimeout(checkTimer);
-      if (timeoutTimer) clearTimeout(timeoutTimer);
-      resolve();
-    };
-    const isNavigationDone = (url) => {
-      return isTargetUrl(url, targetUrl) || normalizeUrlForComparison(url) !== beforeNormalized;
-    };
-    const listener = (id, info, tab2) => {
-      if (id !== tabId) return;
-      if (info.status === "complete" && isNavigationDone(tab2.url ?? info.url)) {
-        finish();
-      }
-    };
-    chrome.tabs.onUpdated.addListener(listener);
-    checkTimer = setTimeout(async () => {
-      try {
-        const currentTab = await chrome.tabs.get(tabId);
-        if (currentTab.status === "complete" && isNavigationDone(currentTab.url)) {
-          finish();
+  if (!completedDuringTrigger) {
+    await new Promise((resolve) => {
+      let settled = false;
+      let checkTimer = null;
+      let timeoutTimer = null;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        onUpdatedDone = null;
+        chrome.tabs.onUpdated.removeListener(navListener);
+        if (checkTimer) clearTimeout(checkTimer);
+        if (timeoutTimer) clearTimeout(timeoutTimer);
+        resolve();
+      };
+      onUpdatedDone = finish;
+      checkTimer = setTimeout(async () => {
+        try {
+          const currentTab = await chrome.tabs.get(tabId);
+          if (currentTab.status === "loading") {
+            if (canInferStartFromLoadingSnapshot) {
+              reloadStarted = true;
+            }
+            return;
+          }
+          if (currentTab.status === "complete" && isNavigationDone(currentTab.url)) {
+            if (!reloadStarted && normalizeUrlForComparison(currentTab.url) === beforeNormalized) {
+              return;
+            }
+            reloadStarted = true;
+            finish();
+          }
+        } catch {
         }
-      } catch {
-      }
-    }, 100);
-    timeoutTimer = setTimeout(() => {
-      timedOut = true;
-      console.warn(`[opencli] Navigate to ${targetUrl} timed out after 15s`);
-      finish();
-    }, 15e3);
-  });
+      }, 100);
+      timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        console.warn(`[opencli] Navigate to ${targetUrl} timed out after 15s`);
+        finish();
+      }, 15e3);
+    });
+  } else {
+    chrome.tabs.onUpdated.removeListener(navListener);
+  }
   if (releaseAfterNavigation && !hasActiveNetworkCapture(tabId)) {
     await detach(tabId).catch(() => {
     });
@@ -3135,8 +3291,6 @@ async function releaseLeaseUnlocked(leaseKey, reason = "released") {
     if (session.tabPlacement === "existing-window") {
       const ownedIds = session.ownedTabIds ?? (session.preferredTabId !== null ? [session.preferredTabId] : []);
       const keepId = session.preferredTabId ?? ownedIds[0] ?? null;
-      const keepSet = new Set(keepId !== null ? [keepId] : []);
-      await sweepExtraIdleTabsInWindowUnlocked(leaseKey, session.windowId, keepSet);
       const { occupiedTabIds } = collectOtherSessionTabSets(leaseKey);
       for (const ownedId of ownedIds) {
         if (occupiedTabIds.has(ownedId)) continue;
@@ -3159,7 +3313,7 @@ async function releaseLeaseUnlocked(leaseKey, reason = "released") {
           evictTab(ownedId);
         }
       }
-      console.log(`[opencli] Released existing-window tab lease(s) [${ownedIds.join(",")}] (converged to single tab=${keepId ?? "none"}, session=${session.session}, surface=${session.surface}, ${reason})`);
+      console.log(`[opencli] Released existing-window tab lease(s) [${ownedIds.join(",")}] (reusable tab=${keepId ?? "none"}, session=${session.session}, surface=${session.surface}, ${reason})`);
     } else {
       const tabId = session.preferredTabId;
       if (tabId !== null) {

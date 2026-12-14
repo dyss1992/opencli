@@ -400,7 +400,7 @@ const activeCommandCounts = new Map<string, number>();
 
 const selfReloader = createExtensionReloader({
   ready: () => workerReady,
-  isIdle: () => [...activeCommandCounts.values()].every(count => count === 0),
+  isIdle: () => isExtensionIdleForReload(),
   reload: () => chrome.runtime.reload(),
   schedule: (callback, delayMs) => setTimeout(callback, delayMs),
 });
@@ -1384,26 +1384,34 @@ function scoreExistingTabMatch(tabUrlStr: string | undefined, targetUrlStr: stri
   return 1;
 }
 
-function removeTabFromIdleSessions(tabId: number, keepLeaseKey: string): void {
-  for (const [otherKey, otherSession] of automationSessions.entries()) {
-    if (otherKey === keepLeaseKey) continue;
-    if ((activeCommandCounts.get(otherKey) ?? 0) > 0 || !otherSession.owned) continue;
-    const matchesPreferred = otherSession.preferredTabId === tabId;
-    const matchesOwned = otherSession.ownedTabIds?.includes(tabId) === true;
-    if (!matchesPreferred && !matchesOwned) continue;
-    const remainingIds = (otherSession.ownedTabIds ?? []).filter(id => id !== tabId);
-    if (remainingIds.length === 0 && (matchesPreferred || otherSession.preferredTabId === null)) {
-      if (otherSession.idleTimer) clearTimeout(otherSession.idleTimer);
-      automationSessions.delete(otherKey);
-      sessionOverrides.delete(otherKey);
-      scheduleIdleAlarm(otherKey, IDLE_TIMEOUT_NONE);
-    } else {
-      otherSession.ownedTabIds = remainingIds;
-      if (matchesPreferred) {
-        otherSession.preferredTabId = remainingIds[0] ?? null;
-      }
+function hasActiveNetworkCapture(tabId: number): boolean {
+  const fn = (executor as { hasActiveNetworkCapture?: (id: number) => boolean }).hasActiveNetworkCapture;
+  return typeof fn === 'function' ? fn(tabId) : false;
+}
+
+function hasAnyActiveNetworkCapture(): boolean {
+  const anyFn = (executor as { hasAnyActiveNetworkCapture?: () => boolean }).hasAnyActiveNetworkCapture;
+  if (typeof anyFn === 'function' && anyFn()) return true;
+  for (const session of automationSessions.values()) {
+    if (session.preferredTabId !== null && hasActiveNetworkCapture(session.preferredTabId)) return true;
+    for (const id of session.ownedTabIds ?? []) {
+      if (hasActiveNetworkCapture(id)) return true;
     }
   }
+  return false;
+}
+
+function isExtensionIdleForReload(): boolean {
+  if (![...activeCommandCounts.values()].every(count => count === 0)) return false;
+  if (closingLeases.size > 0 || closingTabs.size > 0) return false;
+  if (hasAnyActiveNetworkCapture()) return false;
+  // Ephemeral adapter sessions live for a single CLI invocation until releaseLease
+  // or idle timeout; between sequential RPCs (e.g. capture-start -> goto -> read),
+  // activeCommandCounts drops to 0 while the task is still mid-flight.
+  for (const session of automationSessions.values()) {
+    if (session.lifecycle === 'ephemeral') return false;
+  }
+  return true;
 }
 
 async function isTabBlankPage(tabId: number | null): Promise<boolean> {
@@ -1416,17 +1424,17 @@ async function isTabBlankPage(tabId: number | null): Promise<boolean> {
   }
 }
 
-function collectOtherSessionTabSets(leaseKey: string): { occupiedTabIds: Set<number>; idleOwnedTabIds: Set<number> } {
+function collectOtherSessionTabSets(leaseKey: string): { occupiedTabIds: Set<number> } {
   const occupiedTabIds = new Set<number>(closingTabs);
-  const idleOwnedTabIds = new Set<number>();
   for (const [otherKey, otherSession] of automationSessions.entries()) {
     if (otherKey === leaseKey) continue;
-    const isBusy = !otherSession.owned || (activeCommandCounts.get(otherKey) ?? 0) > 0;
-    const targetSet = isBusy ? occupiedTabIds : idleOwnedTabIds;
-    if (otherSession.preferredTabId !== null) targetSet.add(otherSession.preferredTabId);
-    for (const id of otherSession.ownedTabIds ?? []) targetSet.add(id);
+    // Any live lease in automationSessions (borrowed, ephemeral, or persistent)
+    // owns its tab(s) until explicitly released or closed; peer sessions must
+    // not adopt or sweep them between RPCs.
+    if (otherSession.preferredTabId !== null) occupiedTabIds.add(otherSession.preferredTabId);
+    for (const id of otherSession.ownedTabIds ?? []) occupiedTabIds.add(id);
   }
-  return { occupiedTabIds, idleOwnedTabIds };
+  return { occupiedTabIds };
 }
 
 async function sweepExtraIdleTabsInWindowUnlocked(
@@ -1441,14 +1449,13 @@ async function sweepExtraIdleTabsInWindowUnlocked(
   const protectedIds = new Set<number>([...keepTabIds, ...occupiedTabIds]);
   for (const tab of windowTabs) {
     const dupId = tab.id;
-    if (dupId === undefined || tab.pinned === true || protectedIds.has(dupId)) continue;
+    if (dupId === undefined || tab.pinned === true || protectedIds.has(dupId) || hasActiveNetworkCapture(dupId)) continue;
     const liveSiblings = await chrome.tabs.query({ windowId }).catch(() => []);
     if (liveSiblings.length <= 1 || !liveSiblings.some(other => other.id !== dupId)) break;
     const liveTab = liveSiblings.find(t => t.id === dupId);
     if (!liveTab || liveTab.pinned === true) continue;
     const { occupiedTabIds: liveOccupied } = collectOtherSessionTabSets(leaseKey);
-    if (keepTabIds.has(dupId) || liveOccupied.has(dupId)) continue;
-    removeTabFromIdleSessions(dupId, leaseKey);
+    if (keepTabIds.has(dupId) || liveOccupied.has(dupId) || hasActiveNetworkCapture(dupId)) continue;
     await closeTabQuietly(dupId, liveTab).catch(() => {});
   }
 }
@@ -1464,13 +1471,19 @@ async function findAndAdoptExistingWindowTabUnlocked(leaseKey: string, targetUrl
   const normalTabs = allTabs.filter(t => t.id !== undefined && normalWindowIds.has(t.windowId));
   if (normalTabs.length === 0) return null;
 
-  const { occupiedTabIds, idleOwnedTabIds } = collectOtherSessionTabSets(leaseKey);
+  const { occupiedTabIds } = collectOtherSessionTabSets(leaseKey);
+  const prevSession = automationSessions.get(leaseKey);
+  const selfOwnedIds = new Set<number>(prevSession?.ownedTabIds ?? []);
+  if (prevSession?.preferredTabId !== null && prevSession?.preferredTabId !== undefined) {
+    selfOwnedIds.add(prevSession.preferredTabId);
+  }
 
   // Dedicated automation profile: reuse any non-occupied idle tab in the
   // existing normal window (preferring exact/prefix/host matches first, then
   // falling back to any other idle tab rather than creating a new tab).
   const candidates = normalTabs
     .filter(tab => tab.id !== undefined && tab.pinned !== true && !occupiedTabIds.has(tab.id))
+    .filter(tab => !hasActiveNetworkCapture(tab.id!) || selfOwnedIds.has(tab.id!))
     .filter(tab => targetUrl !== undefined || isDebuggableUrl(tab.url))
     .map(tab => ({ tab, score: targetUrl ? scoreExistingTabMatch(tab.url, targetUrl) : 0 }));
 
@@ -1484,9 +1497,6 @@ async function findAndAdoptExistingWindowTabUnlocked(leaseKey: string, targetUrl
     const aSafe = isSafeNavigationUrl(a.tab.url ?? '') ? 0 : 1;
     const bSafe = isSafeNavigationUrl(b.tab.url ?? '') ? 0 : 1;
     if (aSafe !== bSafe) return aSafe - bSafe;
-    const aIdleOwned = idleOwnedTabIds.has(a.tab.id!) ? 0 : 1;
-    const bIdleOwned = idleOwnedTabIds.has(b.tab.id!) ? 0 : 1;
-    if (aIdleOwned !== bIdleOwned) return aIdleOwned - bIdleOwned;
     return a.tab.id! - b.tab.id!;
   });
 
@@ -1494,10 +1504,13 @@ async function findAndAdoptExistingWindowTabUnlocked(leaseKey: string, targetUrl
   const chosenTab = chosen.tab;
   const chosenId = chosenTab.id!;
 
-  removeTabFromIdleSessions(chosenId, leaseKey);
-
-  const prevSession = automationSessions.get(leaseKey);
-  const prevBlankId = (prevSession?.preferredTabId !== null && prevSession?.preferredTabId !== undefined && prevSession.preferredTabId !== chosenId && await isTabBlankPage(prevSession.preferredTabId))
+  const prevBlankId = (
+    prevSession?.preferredTabId !== null
+    && prevSession?.preferredTabId !== undefined
+    && prevSession.preferredTabId !== chosenId
+    && !hasActiveNetworkCapture(prevSession.preferredTabId)
+    && await isTabBlankPage(prevSession.preferredTabId)
+  )
     ? prevSession.preferredTabId
     : null;
 
@@ -1656,6 +1669,8 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
       sessionOverrides.delete(leaseKey);
       scheduleIdleAlarm(leaseKey, IDLE_TIMEOUT_NONE);
       console.log(`[opencli] Session ${session.session} detached from tab ${tabId} (tab closed)`);
+    } else if (session.ownedTabIds?.includes(tabId)) {
+      session.ownedTabIds = session.ownedTabIds.filter(id => id !== tabId);
     }
   }
   await persistRuntimeState();
@@ -2254,7 +2269,10 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
   let resolved: ResolvedTab | null = null;
   if (cmdTabId === undefined && getTabPlacement(leaseKey) === 'existing-window') {
     const existing = automationSessions.get(leaseKey);
-    if (!existing || existing.preferredTabId === null || await isTabBlankPage(existing.preferredTabId)) {
+    const hasArmedCapture = existing?.preferredTabId !== null
+      && existing?.preferredTabId !== undefined
+      && hasActiveNetworkCapture(existing.preferredTabId);
+    if (!hasArmedCapture && (!existing || existing.preferredTabId === null || await isTabBlankPage(existing.preferredTabId))) {
       resolved = await withLeaseMutation(() => findAndAdoptExistingWindowTabUnlocked(leaseKey, cmd.url!));
     }
   }
@@ -2270,9 +2288,16 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
   }
   const beforeNormalized = normalizeUrlForComparison(beforeTab.url);
   const targetUrl = cmd.url;
+  const hasArmedCaptureOnTab = hasActiveNetworkCapture(tabId);
+  const isSameUrl = isTargetUrl(beforeTab.url, targetUrl);
+  const canSkipNavigation = isSameUrl && beforeTab.status === 'complete' && !hasArmedCaptureOnTab;
+  const requireFreshSameUrlLoad = isSameUrl && hasArmedCaptureOnTab;
+  const canInferStartFromLoadingSnapshot = beforeTab.status === 'complete' || beforeTab.status === 'unloaded';
 
   // Fast-path: tab is already at the target URL and fully loaded.
-  if (beforeTab.status === 'complete' && isTargetUrl(beforeTab.url, targetUrl)) {
+  // Never skip navigation when network capture is armed on this tab: the caller
+  // explicitly armed capture before goto() to observe a fresh load of this URL.
+  if (canSkipNavigation) {
     return pageScopedResult(cmd.id, tabId, { title: beforeTab.title, url: beforeTab.url, timedOut: false });
   }
 
@@ -2302,10 +2327,43 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
   // detach was there for: some sites (observed on creator.xiaohongshu.com
   // flows) keep a stale attach state across navigation and the next
   // Runtime.evaluate fails with "Inspected target navigated or closed".
-  const releaseAfterNavigation = !executor.hasActiveNetworkCapture(tabId);
+  const releaseAfterNavigation = !hasArmedCaptureOnTab;
+  let reloadStarted = !requireFreshSameUrlLoad;
+  let completedDuringTrigger = false;
+  let onUpdatedDone: (() => void) | null = null;
+  const isNavigationDone = (url: string | undefined): boolean => {
+    return isTargetUrl(url, targetUrl) || normalizeUrlForComparison(url) !== beforeNormalized;
+  };
+  const navListener = (id: number, info: chrome.tabs.TabChangeInfo, updatedTab?: chrome.tabs.Tab) => {
+    if (id !== tabId) return;
+    if (info.status === 'loading') {
+      reloadStarted = true;
+      return;
+    }
+    const url = updatedTab?.url ?? info.url;
+    if (info.status === 'complete' && isNavigationDone(url)) {
+      // For a forced same-URL navigation with capture armed, ignore stale
+      // pre-navigation 'complete' events for the same URL until this navigation
+      // has observed 'loading' (or a redirect to a different URL proves the new
+      // navigation started).
+      if (!reloadStarted && normalizeUrlForComparison(url) === beforeNormalized) {
+        return;
+      }
+      reloadStarted = true;
+      completedDuringTrigger = true;
+      onUpdatedDone?.();
+    }
+  };
+  chrome.tabs.onUpdated.addListener(navListener);
   try {
-    await chrome.tabs.update(tabId, { url: targetUrl });
+    const reloadTabs = (chrome.tabs as unknown as { reload?: (id: number) => Promise<void> }).reload;
+    if (requireFreshSameUrlLoad && typeof reloadTabs === 'function') {
+      await reloadTabs(tabId);
+    } else {
+      await chrome.tabs.update(tabId, { url: targetUrl });
+    }
   } catch (err) {
+    chrome.tabs.onUpdated.removeListener(navListener);
     if (releaseAfterNavigation) await executor.detach(tabId).catch(() => {});
     throw err;
   }
@@ -2314,54 +2372,63 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
   // - the URL matches the target (handles same-URL / canonicalized navigations), OR
   // - the URL differs from the pre-navigation URL (handles redirects).
   let timedOut = false;
-  await new Promise<void>((resolve) => {
-    let settled = false;
-    let checkTimer: ReturnType<typeof setTimeout> | null = null;
-    let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  if (!completedDuringTrigger) {
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      let checkTimer: ReturnType<typeof setTimeout> | null = null;
+      let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      chrome.tabs.onUpdated.removeListener(listener);
-      if (checkTimer) clearTimeout(checkTimer);
-      if (timeoutTimer) clearTimeout(timeoutTimer);
-      resolve();
-    };
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        onUpdatedDone = null;
+        chrome.tabs.onUpdated.removeListener(navListener);
+        if (checkTimer) clearTimeout(checkTimer);
+        if (timeoutTimer) clearTimeout(timeoutTimer);
+        resolve();
+      };
 
-    const isNavigationDone = (url: string | undefined): boolean => {
-      return isTargetUrl(url, targetUrl) || normalizeUrlForComparison(url) !== beforeNormalized;
-    };
+      onUpdatedDone = finish;
 
-    const listener = (id: number, info: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => {
-      if (id !== tabId) return;
-      if (info.status === 'complete' && isNavigationDone(tab.url ?? info.url)) {
+      // Also check if the tab already navigated (e.g. instant cache hit).
+      // For a forced same-URL navigation with capture armed, only trust a
+      // same-URL 'complete' state after observing this navigation start
+      // ('loading' or URL change). Never treat a pre-existing 'loading'
+      // snapshot from before trigger as evidence that the new load began.
+      checkTimer = setTimeout(async () => {
+        try {
+          const currentTab = await chrome.tabs.get(tabId);
+          if (currentTab.status === 'loading') {
+            if (canInferStartFromLoadingSnapshot) {
+              reloadStarted = true;
+            }
+            return;
+          }
+          if (currentTab.status === 'complete' && isNavigationDone(currentTab.url)) {
+            if (!reloadStarted && normalizeUrlForComparison(currentTab.url) === beforeNormalized) {
+              return;
+            }
+            reloadStarted = true;
+            finish();
+          }
+        } catch { /* tab gone */ }
+      }, 100);
+
+      // Timeout fallback with warning
+      timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        console.warn(`[opencli] Navigate to ${targetUrl} timed out after 15s`);
         finish();
-      }
-    };
-    chrome.tabs.onUpdated.addListener(listener);
-
-    // Also check if the tab already navigated (e.g. instant cache hit)
-    checkTimer = setTimeout(async () => {
-      try {
-        const currentTab = await chrome.tabs.get(tabId);
-        if (currentTab.status === 'complete' && isNavigationDone(currentTab.url)) {
-          finish();
-        }
-      } catch { /* tab gone */ }
-    }, 100);
-
-    // Timeout fallback with warning
-    timeoutTimer = setTimeout(() => {
-      timedOut = true;
-      console.warn(`[opencli] Navigate to ${targetUrl} timed out after 15s`);
-      finish();
-    }, 15000);
-  });
+      }, 15000);
+    });
+  } else {
+    chrome.tabs.onUpdated.removeListener(navListener);
+  }
 
   // Navigation is settled (or timed out): release the session we held open for
   // the dialog window above. Capture may have been armed while the load ran, so
   // re-check before tearing it down.
-  if (releaseAfterNavigation && !executor.hasActiveNetworkCapture(tabId)) {
+  if (releaseAfterNavigation && !hasActiveNetworkCapture(tabId)) {
     await executor.detach(tabId).catch(() => {});
   }
 
@@ -2801,10 +2868,10 @@ async function releaseLeaseUnlocked(leaseKey: string, reason: string = 'released
 
   if (session.owned) {
     if (session.tabPlacement === 'existing-window') {
+      // Only clean up resources owned by this lease; never sweep other tabs in
+      // the shared window during release so concurrent peer sessions remain intact.
       const ownedIds = session.ownedTabIds ?? (session.preferredTabId !== null ? [session.preferredTabId] : []);
       const keepId = session.preferredTabId ?? ownedIds[0] ?? null;
-      const keepSet = new Set<number>(keepId !== null ? [keepId] : []);
-      await sweepExtraIdleTabsInWindowUnlocked(leaseKey, session.windowId, keepSet);
       const { occupiedTabIds } = collectOtherSessionTabSets(leaseKey);
       for (const ownedId of ownedIds) {
         if (occupiedTabIds.has(ownedId)) continue;
@@ -2825,7 +2892,7 @@ async function releaseLeaseUnlocked(leaseKey: string, reason: string = 'released
           identity.evictTab(ownedId);
         }
       }
-      console.log(`[opencli] Released existing-window tab lease(s) [${ownedIds.join(',')}] (converged to single tab=${keepId ?? 'none'}, session=${session.session}, surface=${session.surface}, ${reason})`);
+      console.log(`[opencli] Released existing-window tab lease(s) [${ownedIds.join(',')}] (reusable tab=${keepId ?? 'none'}, session=${session.session}, surface=${session.surface}, ${reason})`);
     } else {
     const tabId = session.preferredTabId;
     if (tabId !== null) {

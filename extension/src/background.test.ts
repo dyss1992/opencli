@@ -3208,7 +3208,7 @@ describe('background tab isolation', () => {
     expect(tabs.map(t => t.id)).toEqual([30]);
   });
 
-  it('serializes concurrent releaseLease and tabs:new without closing active peer tabs or the last tab in the window', async () => {
+  it('serializes concurrent releaseLease and tabs:new without closing active peer tabs, unrelated window tabs, or the last tab in the window', async () => {
     const { chrome, tabs } = createChromeMock();
     tabs.splice(
       0,
@@ -3221,11 +3221,12 @@ describe('background tab isolation', () => {
     });
     const removeGate = deferred<void>();
     const events: string[] = [];
-    let releaseEnteredSweep = false;
+    let gatedRemoveTabId: number | null = null;
+    let releaseEnteredClose = false;
     chrome.tabs.remove = vi.fn(async (id: number) => {
       events.push(`remove:start:${id}`);
-      if (id === 101 && !releaseEnteredSweep) {
-        releaseEnteredSweep = true;
+      if (id === gatedRemoveTabId && !releaseEnteredClose) {
+        releaseEnteredClose = true;
         await removeGate.promise;
       }
       const idx = tabs.findIndex(t => t.id === id);
@@ -3274,7 +3275,20 @@ describe('background tab isolation', () => {
       tabPlacement: 'existing-window',
     });
 
-    // Establish releasing session owning its own tab.
+    // Establish releasing session owning two tabs (extra + preferred) so release
+    // cleans up only its own extra owned tab without sweeping unrelated window tabs.
+    const releasingExtra = await mod.__test__.handleCommand({
+      id: 'releasing-extra',
+      action: 'tabs',
+      op: 'new',
+      surface: 'adapter',
+      session: 'site:qn:order',
+      url: 'https://qn.taobao.com/home.htm/order-extra',
+      tabPlacement: 'existing-window',
+    });
+    expect(releasingExtra.ok).toBe(true);
+    const releasingExtraTabId = mod.__test__.getSession(releasingKey)!.preferredTabId!;
+
     const releasingCreate = await mod.__test__.handleCommand({
       id: 'releasing-new',
       action: 'tabs',
@@ -3286,6 +3300,7 @@ describe('background tab isolation', () => {
     });
     expect(releasingCreate.ok).toBe(true);
     const releasingTabId = mod.__test__.getSession(releasingKey)!.preferredTabId!;
+    gatedRemoveTabId = releasingExtraTabId;
 
     events.length = 0;
     // Concurrently trigger releaseLease on session B and tabs:new on session C.
@@ -3300,12 +3315,12 @@ describe('background tab isolation', () => {
       tabPlacement: 'existing-window',
     });
 
-    // Wait a tick so releaseLease enters the sweep on tab 101 and pauses on removeGate.
+    // Wait a tick so releaseLease enters removal on its own extra tab and pauses on removeGate.
     await new Promise(resolve => setTimeout(resolve, 10));
     // tabs:new must be queued behind releaseLease via withLeaseMutation (not interleaved).
     expect(events).not.toContain('create:https://qn.taobao.com/home.htm/third-live');
 
-    // Unblock sweep removal and active peer command.
+    // Unblock extra-tab removal and active peer command.
     removeGate.resolve();
     const [, concurrentNewRes] = await Promise.all([releasePromise, concurrentNewPromise]);
     execGate.resolve(undefined);
@@ -3313,13 +3328,15 @@ describe('background tab isolation', () => {
 
     expect(concurrentNewRes.ok).toBe(true);
     const thirdTabId = mod.__test__.getSession(adapterKey('site:qn:third'))!.preferredTabId!;
-    // Active peer tab, releasing session's kept warm tab, and newly created third session tab
-    // must all survive, while extra idle tabs 100 & 101 were swept.
+    // Active peer tab, releasing session's kept warm tab, newly created third session tab,
+    // and unrelated window tabs (100, 101) survive release, while releasingKey's own extra tab is closed.
     expect(tabs.some(t => t.id === peerTabId)).toBe(true);
     expect(tabs.some(t => t.id === releasingTabId)).toBe(true);
     expect(tabs.some(t => t.id === thirdTabId)).toBe(true);
-    expect(tabs.some(t => t.id === 101)).toBe(false);
-    expect(events.indexOf('remove:end:101')).toBeLessThan(events.indexOf('create:https://qn.taobao.com/home.htm/third-live'));
+    expect(tabs.some(t => t.id === 100)).toBe(true);
+    expect(tabs.some(t => t.id === 101)).toBe(true);
+    expect(tabs.some(t => t.id === releasingExtraTabId)).toBe(false);
+    expect(events.indexOf(`remove:end:${releasingExtraTabId}`)).toBeLessThan(events.indexOf('create:https://qn.taobao.com/home.htm/third-live'));
 
     // Direct concurrency guard on closeTabQuietly: if sibling disappears mid-attach,
     // never call chrome.tabs.remove on the last surviving tab.
@@ -3707,5 +3724,912 @@ describe('background tab isolation', () => {
       'remove-noop:65',
       'detach:65',
     ]);
+  });
+
+  it('preserves a blank tab with armed network capture during existing-window navigate instead of adopting another tab', async () => {
+    const { chrome, tabs } = createChromeMock();
+    tabs.splice(
+      0,
+      tabs.length,
+      { id: 70, windowId: 1, url: 'about:blank', title: '', active: false, status: 'complete', groupId: -1 },
+      { id: 71, windowId: 1, url: 'https://www.goofish.com/item?id=old-item', title: 'Old Item', active: true, status: 'complete', groupId: -1 },
+    );
+    const updatedListeners: Array<(id: number, info: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => void> = [];
+    chrome.tabs.onUpdated = {
+      addListener: vi.fn((fn) => { updatedListeners.push(fn); }),
+      removeListener: vi.fn((fn) => {
+        const idx = updatedListeners.indexOf(fn);
+        if (idx >= 0) updatedListeners.splice(idx, 1);
+      }),
+    };
+    chrome.tabs.update = vi.fn(async (tabId: number, updates: { url?: string }) => {
+      const tab = tabs.find(t => t.id === tabId)!;
+      if (updates.url !== undefined) tab.url = updates.url;
+      tab.status = 'complete';
+      for (const listener of [...updatedListeners]) {
+        listener(tabId, { status: 'complete', url: tab.url }, tab as chrome.tabs.Tab);
+      }
+      return tab;
+    });
+    chrome.tabs.remove = vi.fn(async (id: number) => {
+      const idx = tabs.findIndex(t => t.id === id);
+      if (idx >= 0) tabs.splice(idx, 1);
+    });
+    Object.assign(chrome.windows, {
+      getAll: vi.fn(async () => [{ id: 1, type: 'normal', focused: false, state: 'normal' }]),
+    });
+    vi.stubGlobal('chrome', chrome);
+
+    const armedTabs = new Set<number>();
+    const startCapture = vi.fn(async (tabId: number) => { armedTabs.add(tabId); });
+    const readCapture = vi.fn(async (tabId: number) => armedTabs.has(tabId) ? [{ url: 'https://h5api.m.goofish.com/h5/mtop.taobao.idle.pc.detail/1.0/' }] : []);
+    const detachMock = vi.fn(async (tabId: number) => { armedTabs.delete(tabId); });
+    vi.doMock('./cdp', () => ({
+      registerListeners: vi.fn(),
+      registerFrameTracking: vi.fn(),
+      ensureAttached: vi.fn(async () => {}),
+      hasActiveNetworkCapture: vi.fn((tabId: number) => armedTabs.has(tabId)),
+      startNetworkCapture: startCapture,
+      readNetworkCapture: readCapture,
+      detach: detachMock,
+    }));
+
+    const mod = await import('./background');
+    const session = 'site:goofish:ephemeral-blank-capture';
+    const leaseKey = adapterKey(session);
+    // Simulate a session that already owns blank tab 70 with network capture armed
+    // (the exact state created when startNetworkCapture ran on a blank tab before goto).
+    mod.__test__.sessionOverrides.set(leaseKey, { tabPlacement: 'existing-window', lifecycle: 'ephemeral' });
+    mod.__test__.setSession(leaseKey, {
+      windowId: 1,
+      owned: true,
+      preferredTabId: 70,
+    });
+    armedTabs.add(70);
+
+    // Navigate WITHOUT cmd.page (even an older CLI that doesn't cache startNetworkCapture's page).
+    const nav = await mod.__test__.handleCommand({
+      id: 'capture-nav-no-page',
+      action: 'navigate',
+      surface: 'adapter',
+      session,
+      siteSession: 'ephemeral',
+      tabPlacement: 'existing-window',
+      url: 'https://www.goofish.com/item?id=999999',
+    });
+    expect(nav).toMatchObject({ ok: true, page: 'target-70' });
+    // Tab 70 stayed owned and navigated directly; capture remained armed and was not detached.
+    expect(mod.__test__.getSession(leaseKey)).toMatchObject({
+      preferredTabId: 70,
+      ownedTabIds: [70],
+    });
+    expect(armedTabs.has(70)).toBe(true);
+    expect(detachMock).not.toHaveBeenCalledWith(70);
+
+    // Subsequent network-capture-read with target-70 succeeds without tab_not_owned.
+    const captured = await mod.__test__.handleCommand({
+      id: 'capture-read-after-nav',
+      action: 'network-capture-read',
+      surface: 'adapter',
+      session,
+      siteSession: 'ephemeral',
+      tabPlacement: 'existing-window',
+      page: 'target-70',
+    });
+    expect(captured).toMatchObject({
+      ok: true,
+      page: 'target-70',
+      data: [{ url: 'https://h5api.m.goofish.com/h5/mtop.taobao.idle.pc.detail/1.0/' }],
+    });
+  });
+
+  it('reloads instead of taking the same-URL fast-path when network capture is armed on the target tab', async () => {
+    const { chrome, tabs } = createChromeMock();
+    tabs.splice(
+      0,
+      tabs.length,
+      { id: 80, windowId: 1, url: 'https://www.goofish.com/item?id=123456', title: 'Same Item', active: true, status: 'complete', groupId: -1 },
+    );
+    const updatedListeners: Array<(id: number, info: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => void> = [];
+    chrome.tabs.onUpdated = {
+      addListener: vi.fn((fn) => { updatedListeners.push(fn); }),
+      removeListener: vi.fn((fn) => {
+        const idx = updatedListeners.indexOf(fn);
+        if (idx >= 0) updatedListeners.splice(idx, 1);
+      }),
+    };
+    const reloadMock = vi.fn(async (tabId: number) => {
+      const tab = tabs.find(t => t.id === tabId)!;
+      tab.status = 'loading';
+      for (const listener of [...updatedListeners]) {
+        listener(tabId, { status: 'loading' }, tab as chrome.tabs.Tab);
+      }
+      tab.status = 'complete';
+      for (const listener of [...updatedListeners]) {
+        listener(tabId, { status: 'complete', url: tab.url }, tab as chrome.tabs.Tab);
+      }
+    });
+    Object.assign(chrome.tabs, { reload: reloadMock });
+    Object.assign(chrome.windows, {
+      getAll: vi.fn(async () => [{ id: 1, type: 'normal', focused: false, state: 'normal' }]),
+    });
+    vi.stubGlobal('chrome', chrome);
+
+    const armedTabs = new Set<number>();
+    const detachMock = vi.fn(async () => {});
+    vi.doMock('./cdp', () => ({
+      registerListeners: vi.fn(),
+      registerFrameTracking: vi.fn(),
+      ensureAttached: vi.fn(async () => {}),
+      hasActiveNetworkCapture: vi.fn((tabId: number) => armedTabs.has(tabId)),
+      startNetworkCapture: vi.fn(async (tabId: number) => { armedTabs.add(tabId); }),
+      readNetworkCapture: vi.fn(async () => [{ url: 'https://h5api.m.goofish.com/h5/mtop.taobao.idle.pc.detail/1.0/' }]),
+      detach: detachMock,
+    }));
+
+    const mod = await import('./background');
+    const session = 'site:goofish:same-url-retry';
+
+    const startRes = await mod.__test__.handleCommand({
+      id: 'same-url-capture-start',
+      action: 'network-capture-start',
+      surface: 'adapter',
+      session,
+      siteSession: 'ephemeral',
+      tabPlacement: 'existing-window',
+      pattern: '/h5/mtop.taobao.idle.pc.detail/1.0/',
+    });
+    expect(startRes).toMatchObject({ ok: true, page: 'target-80' });
+    expect(armedTabs.has(80)).toBe(true);
+
+    const navRes = await mod.__test__.handleCommand({
+      id: 'same-url-capture-nav',
+      action: 'navigate',
+      surface: 'adapter',
+      session,
+      siteSession: 'ephemeral',
+      tabPlacement: 'existing-window',
+      page: 'target-80',
+      url: 'https://www.goofish.com/item?id=123456',
+    });
+    expect(navRes).toMatchObject({ ok: true, page: 'target-80', data: { timedOut: false } });
+    expect(reloadMock).toHaveBeenCalledWith(80);
+    expect(detachMock).not.toHaveBeenCalled();
+    expect(updatedListeners).toHaveLength(0);
+  });
+
+  it('ignores stale pre-reload same-URL complete events until new loading starts and cleans up on timeout', async () => {
+    const { chrome, tabs } = createChromeMock();
+    tabs.splice(
+      0,
+      tabs.length,
+      { id: 81, windowId: 1, url: 'https://www.goofish.com/item?id=555555', title: 'Same Item', active: true, status: 'complete', groupId: -1 },
+    );
+    const updatedListeners: Array<(id: number, info: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => void> = [];
+    chrome.tabs.onUpdated = {
+      addListener: vi.fn((fn) => { updatedListeners.push(fn); }),
+      removeListener: vi.fn((fn) => {
+        const idx = updatedListeners.indexOf(fn);
+        if (idx >= 0) updatedListeners.splice(idx, 1);
+      }),
+    };
+    let newLoadFinished = false;
+    const reloadMock = vi.fn(async (tabId: number) => {
+      const tab = tabs.find(t => t.id === tabId)!;
+      // Emit a stale same-URL complete event BEFORE the new load starts.
+      for (const listener of [...updatedListeners]) {
+        listener(tabId, { status: 'complete', url: tab.url }, tab as chrome.tabs.Tab);
+      }
+      // Delay the real loading -> complete transition past the 100ms polling check
+      // so both the event listener and the polling path must reject stale complete.
+      setTimeout(() => {
+        tab.status = 'loading';
+        for (const listener of [...updatedListeners]) {
+          listener(tabId, { status: 'loading' }, tab as chrome.tabs.Tab);
+        }
+        setTimeout(() => {
+          tab.status = 'complete';
+          newLoadFinished = true;
+          for (const listener of [...updatedListeners]) {
+            listener(tabId, { status: 'complete', url: tab.url }, tab as chrome.tabs.Tab);
+          }
+        }, 20);
+      }, 140);
+    });
+    Object.assign(chrome.tabs, { reload: reloadMock });
+    Object.assign(chrome.windows, {
+      getAll: vi.fn(async () => [{ id: 1, type: 'normal', focused: false, state: 'normal' }]),
+    });
+    vi.stubGlobal('chrome', chrome);
+
+    const armedTabs = new Set<number>();
+    const detachMock = vi.fn(async () => {});
+    vi.doMock('./cdp', () => ({
+      registerListeners: vi.fn(),
+      registerFrameTracking: vi.fn(),
+      ensureAttached: vi.fn(async () => {}),
+      hasActiveNetworkCapture: vi.fn((tabId: number) => armedTabs.has(tabId)),
+      hasAnyActiveNetworkCapture: vi.fn(() => armedTabs.size > 0),
+      startNetworkCapture: vi.fn(async (tabId: number) => { armedTabs.add(tabId); }),
+      readNetworkCapture: vi.fn(async () => []),
+      detach: detachMock,
+    }));
+
+    const mod = await import('./background');
+    const session = 'site:goofish:stale-complete-reload';
+
+    const startRes = await mod.__test__.handleCommand({
+      id: 'stale-complete-start',
+      action: 'network-capture-start',
+      surface: 'adapter',
+      session,
+      siteSession: 'ephemeral',
+      tabPlacement: 'existing-window',
+      pattern: '/h5/mtop.taobao.idle.pc.detail/1.0/',
+    });
+    expect(startRes).toMatchObject({ ok: true, page: 'target-81' });
+
+    const navRes = await mod.__test__.handleCommand({
+      id: 'stale-complete-nav',
+      action: 'navigate',
+      surface: 'adapter',
+      session,
+      siteSession: 'ephemeral',
+      tabPlacement: 'existing-window',
+      page: 'target-81',
+      url: 'https://www.goofish.com/item?id=555555',
+    });
+    expect(newLoadFinished).toBe(true);
+    expect(navRes).toMatchObject({ ok: true, page: 'target-81', data: { timedOut: false } });
+    expect(updatedListeners).toHaveLength(0);
+    expect(detachMock).not.toHaveBeenCalled();
+
+    // Timeout cleanup: if only a stale complete arrives and the new load never begins,
+    // navigate must time out cleanly, remove its listener, and keep capture armed.
+    reloadMock.mockImplementationOnce(async (tabId: number) => {
+      const tab = tabs.find(t => t.id === tabId)!;
+      for (const listener of [...updatedListeners]) {
+        listener(tabId, { status: 'complete', url: tab.url }, tab as chrome.tabs.Tab);
+      }
+    });
+    vi.useFakeTimers();
+    try {
+      const timeoutNavPromise = mod.__test__.handleCommand({
+        id: 'stale-complete-timeout',
+        action: 'navigate',
+        surface: 'adapter',
+        session,
+        siteSession: 'ephemeral',
+        tabPlacement: 'existing-window',
+        page: 'target-81',
+        url: 'https://www.goofish.com/item?id=555555',
+      });
+      await vi.advanceTimersByTimeAsync(15_100);
+      const timeoutNavRes = await timeoutNavPromise;
+      expect(timeoutNavRes).toMatchObject({ ok: true, page: 'target-81', data: { timedOut: true } });
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(updatedListeners).toHaveLength(0);
+    expect(detachMock).not.toHaveBeenCalled();
+  });
+
+  it('waits for new loading when navigating to the same URL on an already-loading tab with armed capture (event, 100ms poll, and pre-existing loading snapshot)', async () => {
+    for (const mode of ['event-stale-complete', 'poll-stale-complete', 'preexisting-loading-past-100ms'] as const) {
+      vi.resetModules();
+      const { chrome, tabs } = createChromeMock();
+      tabs.splice(
+        0,
+        tabs.length,
+        { id: 81, windowId: 1, url: 'https://www.goofish.com/item?id=555555', title: 'Same Item', active: true, status: 'complete', groupId: -1 },
+      );
+      const updatedListeners: Array<(id: number, info: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => void> = [];
+      chrome.tabs.onUpdated = {
+        addListener: vi.fn((fn) => { updatedListeners.push(fn); }),
+        removeListener: vi.fn((fn) => {
+          const idx = updatedListeners.indexOf(fn);
+          if (idx >= 0) updatedListeners.splice(idx, 1);
+        }),
+      };
+      let newLoadFinished = false;
+      const triggerMock = vi.fn(async (tabId: number) => {
+        const tab = tabs.find(t => t.id === tabId)!;
+        if (mode === 'event-stale-complete') {
+          // Old loading page finishes immediately and emits a stale same-URL complete event.
+          tab.status = 'complete';
+          for (const listener of [...updatedListeners]) {
+            listener(tabId, { status: 'complete', url: tab.url }, tab as chrome.tabs.Tab);
+          }
+        } else if (mode === 'poll-stale-complete') {
+          // Old loading page transitions to complete silently without firing onUpdated;
+          // the 100ms checkTimer must NOT treat that stale complete as the new load.
+          tab.status = 'complete';
+        } else {
+          // Old page remains 'loading' across the 100ms checkTimer, then finishes at 120ms.
+          // checkTimer must NOT treat the pre-existing 'loading' snapshot as new-load start.
+          setTimeout(() => {
+            tab.status = 'complete';
+            for (const listener of [...updatedListeners]) {
+              listener(tabId, { status: 'complete', url: tab.url }, tab as chrome.tabs.Tab);
+            }
+          }, 120);
+        }
+        // New navigation starts at 140ms and finishes at 160ms.
+        setTimeout(() => {
+          tab.status = 'loading';
+          for (const listener of [...updatedListeners]) {
+            listener(tabId, { status: 'loading' }, tab as chrome.tabs.Tab);
+          }
+          setTimeout(() => {
+            tab.status = 'complete';
+            newLoadFinished = true;
+            for (const listener of [...updatedListeners]) {
+              listener(tabId, { status: 'complete', url: tab.url }, tab as chrome.tabs.Tab);
+            }
+          }, 20);
+        }, 140);
+        return tab;
+      });
+      if (mode === 'preexisting-loading-past-100ms') {
+        Object.assign(chrome.tabs, { reload: triggerMock });
+      } else {
+        // Test the tabs.update fallback path (no chrome.tabs.reload available).
+        chrome.tabs.update = triggerMock as unknown as typeof chrome.tabs.update;
+      }
+      Object.assign(chrome.windows, {
+        getAll: vi.fn(async () => [{ id: 1, type: 'normal', focused: false, state: 'normal' }]),
+      });
+      vi.stubGlobal('chrome', chrome);
+
+      const armedTabs = new Set<number>();
+      const detachMock = vi.fn(async () => {});
+      vi.doMock('./cdp', () => ({
+        registerListeners: vi.fn(),
+        registerFrameTracking: vi.fn(),
+        ensureAttached: vi.fn(async () => {}),
+        hasActiveNetworkCapture: vi.fn((tabId: number) => armedTabs.has(tabId)),
+        hasAnyActiveNetworkCapture: vi.fn(() => armedTabs.size > 0),
+        startNetworkCapture: vi.fn(async (tabId: number) => { armedTabs.add(tabId); }),
+        readNetworkCapture: vi.fn(async () => []),
+        detach: detachMock,
+      }));
+
+      const mod = await import('./background');
+      const session = `site:goofish:loading-same-url:${mode}`;
+
+      const startRes = await mod.__test__.handleCommand({
+        id: `start-${mode}`,
+        action: 'network-capture-start',
+        surface: 'adapter',
+        session,
+        siteSession: 'ephemeral',
+        tabPlacement: 'existing-window',
+        pattern: '/h5/mtop.taobao.idle.pc.detail/1.0/',
+      });
+      expect(startRes).toMatchObject({ ok: true, page: 'target-81' });
+
+      // Old page is still loading the same URL when navigate() is invoked.
+      tabs[0].status = 'loading';
+
+      const navRes = await mod.__test__.handleCommand({
+        id: `nav-${mode}`,
+        action: 'navigate',
+        surface: 'adapter',
+        session,
+        siteSession: 'ephemeral',
+        tabPlacement: 'existing-window',
+        page: 'target-81',
+        url: 'https://www.goofish.com/item?id=555555',
+      });
+      expect(newLoadFinished).toBe(true);
+      expect(navRes).toMatchObject({ ok: true, page: 'target-81', data: { timedOut: false } });
+      expect(triggerMock).toHaveBeenCalledTimes(1);
+      expect(updatedListeners).toHaveLength(0);
+      expect(detachMock).not.toHaveBeenCalled();
+    }
+  });
+
+  it('handles fast completion, redirect, and timeout cleanup for same-URL navigation on an already-loading tab with armed capture', async () => {
+    const { chrome, tabs } = createChromeMock();
+    tabs.splice(
+      0,
+      tabs.length,
+      { id: 82, windowId: 1, url: 'https://www.goofish.com/item?id=666666', title: 'Same Item', active: true, status: 'complete', groupId: -1 },
+    );
+    const updatedListeners: Array<(id: number, info: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => void> = [];
+    chrome.tabs.onUpdated = {
+      addListener: vi.fn((fn) => { updatedListeners.push(fn); }),
+      removeListener: vi.fn((fn) => {
+        const idx = updatedListeners.indexOf(fn);
+        if (idx >= 0) updatedListeners.splice(idx, 1);
+      }),
+    };
+    const reloadMock = vi.fn(async (tabId: number) => {
+      const tab = tabs.find(t => t.id === tabId)!;
+      tab.status = 'loading';
+      for (const listener of [...updatedListeners]) {
+        listener(tabId, { status: 'loading' }, tab as chrome.tabs.Tab);
+      }
+      tab.status = 'complete';
+      for (const listener of [...updatedListeners]) {
+        listener(tabId, { status: 'complete', url: tab.url }, tab as chrome.tabs.Tab);
+      }
+    });
+    Object.assign(chrome.tabs, { reload: reloadMock });
+    Object.assign(chrome.windows, {
+      getAll: vi.fn(async () => [{ id: 1, type: 'normal', focused: false, state: 'normal' }]),
+    });
+    vi.stubGlobal('chrome', chrome);
+
+    const armedTabs = new Set<number>();
+    const detachMock = vi.fn(async () => {});
+    vi.doMock('./cdp', () => ({
+      registerListeners: vi.fn(),
+      registerFrameTracking: vi.fn(),
+      ensureAttached: vi.fn(async () => {}),
+      hasActiveNetworkCapture: vi.fn((tabId: number) => armedTabs.has(tabId)),
+      hasAnyActiveNetworkCapture: vi.fn(() => armedTabs.size > 0),
+      startNetworkCapture: vi.fn(async (tabId: number) => { armedTabs.add(tabId); }),
+      readNetworkCapture: vi.fn(async () => []),
+      detach: detachMock,
+    }));
+
+    const mod = await import('./background');
+    const session = 'site:goofish:loading-same-url-lifecycle';
+
+    const startRes = await mod.__test__.handleCommand({
+      id: 'loading-lifecycle-start',
+      action: 'network-capture-start',
+      surface: 'adapter',
+      session,
+      siteSession: 'ephemeral',
+      tabPlacement: 'existing-window',
+      pattern: '/h5/mtop.taobao.idle.pc.detail/1.0/',
+    });
+    expect(startRes).toMatchObject({ ok: true, page: 'target-82' });
+
+    // 1. Fast completion during trigger while tab was previously loading.
+    tabs[0].status = 'loading';
+    const fastRes = await mod.__test__.handleCommand({
+      id: 'loading-lifecycle-fast',
+      action: 'navigate',
+      surface: 'adapter',
+      session,
+      siteSession: 'ephemeral',
+      tabPlacement: 'existing-window',
+      page: 'target-82',
+      url: 'https://www.goofish.com/item?id=666666',
+    });
+    expect(fastRes).toMatchObject({ ok: true, page: 'target-82', data: { timedOut: false } });
+    expect(reloadMock).toHaveBeenCalledWith(82);
+    expect(updatedListeners).toHaveLength(0);
+
+    // 2. Redirect to a different URL resolves immediately even without a 'loading' event.
+    tabs[0].status = 'loading';
+    reloadMock.mockImplementationOnce(async (tabId: number) => {
+      const tab = tabs.find(t => t.id === tabId)!;
+      tab.url = 'https://www.goofish.com/login?redirect=item';
+      tab.status = 'complete';
+      for (const listener of [...updatedListeners]) {
+        listener(tabId, { status: 'complete', url: tab.url }, tab as chrome.tabs.Tab);
+      }
+    });
+    const redirectRes = await mod.__test__.handleCommand({
+      id: 'loading-lifecycle-redirect',
+      action: 'navigate',
+      surface: 'adapter',
+      session,
+      siteSession: 'ephemeral',
+      tabPlacement: 'existing-window',
+      page: 'target-82',
+      url: 'https://www.goofish.com/item?id=666666',
+    });
+    expect(redirectRes).toMatchObject({
+      ok: true,
+      page: 'target-82',
+      data: { url: 'https://www.goofish.com/login?redirect=item', timedOut: false },
+    });
+    expect(updatedListeners).toHaveLength(0);
+
+    // 3. Timeout cleanup when tab stays in pre-existing loading / stale complete and never starts a new load.
+    tabs[0].url = 'https://www.goofish.com/item?id=666666';
+    tabs[0].status = 'loading';
+    reloadMock.mockImplementationOnce(async () => {
+      // Tab remains in its pre-existing 'loading' state past 100ms, then finishes old load at 200ms.
+      setTimeout(() => {
+        tabs[0].status = 'complete';
+        for (const listener of [...updatedListeners]) {
+          listener(82, { status: 'complete', url: tabs[0].url }, tabs[0] as chrome.tabs.Tab);
+        }
+      }, 200);
+    });
+    vi.useFakeTimers();
+    try {
+      const timeoutPromise = mod.__test__.handleCommand({
+        id: 'loading-lifecycle-timeout',
+        action: 'navigate',
+        surface: 'adapter',
+        session,
+        siteSession: 'ephemeral',
+        tabPlacement: 'existing-window',
+        page: 'target-82',
+        url: 'https://www.goofish.com/item?id=666666',
+      });
+      await vi.advanceTimersByTimeAsync(15_100);
+      const timeoutRes = await timeoutPromise;
+      expect(timeoutRes).toMatchObject({ ok: true, page: 'target-82', data: { timedOut: true } });
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(updatedListeners).toHaveLength(0);
+    expect(detachMock).not.toHaveBeenCalled();
+  });
+
+  it('protects active ephemeral and persistent sessions across bidirectional startup, interleaved release, follow-up page calls, and bounded repeated runs', async () => {
+    const { chrome, tabs } = createChromeMock();
+    tabs.splice(
+      0,
+      tabs.length,
+      { id: 90, windowId: 1, url: 'https://www.goofish.com/item?id=111', title: 'Goofish', active: true, status: 'complete', groupId: -1 },
+    );
+    const updatedListeners: Array<(id: number, info: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => void> = [];
+    chrome.tabs.onUpdated = {
+      addListener: vi.fn((fn) => { updatedListeners.push(fn); }),
+      removeListener: vi.fn((fn) => {
+        const idx = updatedListeners.indexOf(fn);
+        if (idx >= 0) updatedListeners.splice(idx, 1);
+      }),
+    };
+    chrome.tabs.update = vi.fn(async (tabId: number, updates: { url?: string }) => {
+      const tab = tabs.find(t => t.id === tabId)!;
+      if (updates.url !== undefined) tab.url = updates.url;
+      tab.status = 'complete';
+      for (const listener of [...updatedListeners]) {
+        listener(tabId, { status: 'complete', url: tab.url }, tab as chrome.tabs.Tab);
+      }
+      return tab;
+    });
+    chrome.tabs.remove = vi.fn(async (id: number) => {
+      const idx = tabs.findIndex(t => t.id === id);
+      if (idx >= 0) tabs.splice(idx, 1);
+    });
+    Object.assign(chrome.windows, {
+      getAll: vi.fn(async () => [{ id: 1, type: 'normal', focused: false, state: 'normal' }]),
+    });
+    vi.stubGlobal('chrome', chrome);
+
+    const armedTabs = new Set<number>();
+    vi.doMock('./cdp', () => ({
+      registerListeners: vi.fn(),
+      registerFrameTracking: vi.fn(),
+      ensureAttached: vi.fn(async () => {}),
+      hasActiveNetworkCapture: vi.fn((tabId: number) => armedTabs.has(tabId)),
+      hasAnyActiveNetworkCapture: vi.fn(() => armedTabs.size > 0),
+      startNetworkCapture: vi.fn(async (tabId: number) => { armedTabs.add(tabId); }),
+      readNetworkCapture: vi.fn(async (tabId: number) => armedTabs.has(tabId) ? [{ ok: true }] : []),
+      detach: vi.fn(async (tabId: number) => { armedTabs.delete(tabId); }),
+    }));
+
+    const mod = await import('./background');
+    const goofishSession = 'site:goofish:ephemeral-peer-guard';
+    const qnSession = 'site:qn:order';
+
+    // 1. Forward startup: ephemeral goofish starts first on tab 90, then persistent qn starts.
+    const startRes = await mod.__test__.handleCommand({
+      id: 'ephemeral-start',
+      action: 'network-capture-start',
+      surface: 'adapter',
+      session: goofishSession,
+      siteSession: 'ephemeral',
+      tabPlacement: 'existing-window',
+      pattern: '/h5/mtop.taobao.idle.pc.detail/1.0/',
+    });
+    expect(startRes).toMatchObject({ ok: true, page: 'target-90' });
+
+    const peerNav = await mod.__test__.handleCommand({
+      id: 'peer-qn-nav',
+      action: 'navigate',
+      surface: 'adapter',
+      session: qnSession,
+      siteSession: 'persistent',
+      tabPlacement: 'existing-window',
+      url: 'https://qn.taobao.com/home.htm/trade-platform/tp/sold',
+    });
+    expect(peerNav.ok).toBe(true);
+    expect(peerNav.page).not.toBe('target-90');
+    expect(tabs.some(t => t.id === 90)).toBe(true);
+    expect(mod.__test__.getSession(adapterKey(goofishSession))).toMatchObject({
+      preferredTabId: 90,
+      ownedTabIds: [90],
+    });
+
+    const readRes = await mod.__test__.handleCommand({
+      id: 'ephemeral-read',
+      action: 'network-capture-read',
+      surface: 'adapter',
+      session: goofishSession,
+      siteSession: 'ephemeral',
+      tabPlacement: 'existing-window',
+      page: 'target-90',
+    });
+    expect(readRes).toMatchObject({ ok: true, page: 'target-90', data: [{ ok: true }] });
+
+    // Releasing goofish MUST NOT sweep or invalidate qn's persistent page/session.
+    const closeRes = await mod.__test__.handleCommand({
+      id: 'ephemeral-release',
+      action: 'close-window',
+      surface: 'adapter',
+      session: goofishSession,
+      siteSession: 'ephemeral',
+      tabPlacement: 'existing-window',
+    });
+    expect(closeRes.ok).toBe(true);
+    expect(mod.__test__.getSession(adapterKey(goofishSession))).toBeNull();
+    expect(armedTabs.has(90)).toBe(false);
+    expect(mod.__test__.getSession(adapterKey(qnSession))).not.toBeNull();
+
+    // qn follow-up navigate using peerNav.page MUST succeed (no stale page identity!).
+    const peerFollowUp = await mod.__test__.handleCommand({
+      id: 'peer-qn-followup',
+      action: 'navigate',
+      surface: 'adapter',
+      session: qnSession,
+      siteSession: 'persistent',
+      tabPlacement: 'existing-window',
+      page: peerNav.page,
+      url: 'https://qn.taobao.com/home.htm/trade-platform/tp/unshipped',
+    });
+    expect(peerFollowUp).toMatchObject({ ok: true, page: peerNav.page });
+    // After goofish released, qn's navigate converged the unowned tab 90 away cleanly.
+    expect(tabs).toHaveLength(1);
+
+    // 2. Reverse startup + interleaved release: qn is already active (between RPCs),
+    // goofish starts concurrently and MUST NOT adopt/steal qn's tab.
+    const goofishReverse = 'site:goofish:ephemeral-reverse';
+    const reverseStart = await mod.__test__.handleCommand({
+      id: 'reverse-goofish-start',
+      action: 'network-capture-start',
+      surface: 'adapter',
+      session: goofishReverse,
+      siteSession: 'ephemeral',
+      tabPlacement: 'existing-window',
+      pattern: '/h5/mtop.taobao.idle.pc.detail/1.0/',
+    });
+    expect(reverseStart.ok).toBe(true);
+    expect(reverseStart.page).not.toBe(peerNav.page);
+    expect(tabs).toHaveLength(2);
+
+    const reverseGoofishNav = await mod.__test__.handleCommand({
+      id: 'reverse-goofish-nav',
+      action: 'navigate',
+      surface: 'adapter',
+      session: goofishReverse,
+      siteSession: 'ephemeral',
+      tabPlacement: 'existing-window',
+      page: reverseStart.page,
+      url: 'https://www.goofish.com/item?id=222',
+    });
+    expect(reverseGoofishNav).toMatchObject({ ok: true, page: reverseStart.page });
+
+    // Both sessions still succeed with their own page identities.
+    const qnMidNav = await mod.__test__.handleCommand({
+      id: 'reverse-qn-mid-nav',
+      action: 'navigate',
+      surface: 'adapter',
+      session: qnSession,
+      siteSession: 'persistent',
+      tabPlacement: 'existing-window',
+      page: peerNav.page,
+      url: 'https://qn.taobao.com/home.htm/trade-platform/tp/sold?page=2',
+    });
+    expect(qnMidNav).toMatchObject({ ok: true, page: peerNav.page });
+
+    // Interleaved release: qn releases FIRST while goofish is still active with capture armed.
+    const qnRelease = await mod.__test__.handleCommand({
+      id: 'reverse-qn-release',
+      action: 'close-window',
+      surface: 'adapter',
+      session: qnSession,
+      siteSession: 'persistent',
+      tabPlacement: 'existing-window',
+    });
+    expect(qnRelease.ok).toBe(true);
+    expect(mod.__test__.getSession(adapterKey(qnSession))).toBeNull();
+
+    // goofish still reads capture and navigates on its own page after qn released.
+    const reverseRead = await mod.__test__.handleCommand({
+      id: 'reverse-goofish-read',
+      action: 'network-capture-read',
+      surface: 'adapter',
+      session: goofishReverse,
+      siteSession: 'ephemeral',
+      tabPlacement: 'existing-window',
+      page: reverseStart.page,
+    });
+    expect(reverseRead).toMatchObject({ ok: true, page: reverseStart.page, data: [{ ok: true }] });
+
+    const reverseClose = await mod.__test__.handleCommand({
+      id: 'reverse-goofish-close',
+      action: 'close-window',
+      surface: 'adapter',
+      session: goofishReverse,
+      siteSession: 'ephemeral',
+      tabPlacement: 'existing-window',
+    });
+    expect(reverseClose.ok).toBe(true);
+
+    // 3. Repeated runs alongside an active persistent qn session stay bounded at <= 2 tabs.
+    const qnSteady = await mod.__test__.handleCommand({
+      id: 'steady-qn-nav',
+      action: 'navigate',
+      surface: 'adapter',
+      session: qnSession,
+      siteSession: 'persistent',
+      tabPlacement: 'existing-window',
+      url: 'https://qn.taobao.com/home.htm/trade-platform/tp/sold',
+    });
+    expect(qnSteady.ok).toBe(true);
+
+    for (let i = 1; i <= 5; i++) {
+      const iterSession = `site:goofish:ephemeral-repeat-${i}`;
+      const iterStart = await mod.__test__.handleCommand({
+        id: `repeat-start-${i}`,
+        action: 'network-capture-start',
+        surface: 'adapter',
+        session: iterSession,
+        siteSession: 'ephemeral',
+        tabPlacement: 'existing-window',
+        pattern: '/h5/mtop.taobao.idle.pc.detail/1.0/',
+      });
+      expect(iterStart.ok).toBe(true);
+      expect(iterStart.page).not.toBe(qnSteady.page);
+
+      const iterNav = await mod.__test__.handleCommand({
+        id: `repeat-nav-${i}`,
+        action: 'navigate',
+        surface: 'adapter',
+        session: iterSession,
+        siteSession: 'ephemeral',
+        tabPlacement: 'existing-window',
+        page: iterStart.page,
+        url: `https://www.goofish.com/item?id=${300 + i}`,
+      });
+      expect(iterNav).toMatchObject({ ok: true, page: iterStart.page });
+      expect(tabs.length).toBeLessThanOrEqual(2);
+
+      const iterRead = await mod.__test__.handleCommand({
+        id: `repeat-read-${i}`,
+        action: 'network-capture-read',
+        surface: 'adapter',
+        session: iterSession,
+        siteSession: 'ephemeral',
+        tabPlacement: 'existing-window',
+        page: iterStart.page,
+      });
+      expect(iterRead).toMatchObject({ ok: true, page: iterStart.page, data: [{ ok: true }] });
+
+      const iterClose = await mod.__test__.handleCommand({
+        id: `repeat-close-${i}`,
+        action: 'close-window',
+        surface: 'adapter',
+        session: iterSession,
+        siteSession: 'ephemeral',
+        tabPlacement: 'existing-window',
+      });
+      expect(iterClose.ok).toBe(true);
+      expect(tabs.length).toBeLessThanOrEqual(2);
+    }
+
+    // qn persistent session remains intact after all repeated ephemeral cycles.
+    const qnFinal = await mod.__test__.handleCommand({
+      id: 'steady-qn-final',
+      action: 'navigate',
+      surface: 'adapter',
+      session: qnSession,
+      siteSession: 'persistent',
+      tabPlacement: 'existing-window',
+      page: qnSteady.page,
+      url: 'https://qn.taobao.com/home.htm/trade-platform/tp/unshipped',
+    });
+    expect(qnFinal).toMatchObject({ ok: true, page: qnSteady.page });
+    expect(tabs).toHaveLength(1);
+  });
+
+  it('rejects runtime.reload during inter-RPC capture or ephemeral session gaps and allows reload once idle', async () => {
+    const { chrome, tabs } = createChromeMock();
+    tabs.splice(
+      0,
+      tabs.length,
+      { id: 95, windowId: 1, url: 'https://www.goofish.com/item?id=95', title: 'Goofish', active: true, status: 'complete', groupId: -1 },
+    );
+    const reload = vi.fn();
+    Object.assign(chrome.runtime, { reload });
+    Object.assign(chrome.windows, {
+      getAll: vi.fn(async () => [{ id: 1, type: 'normal', focused: false, state: 'normal' }]),
+    });
+    vi.stubGlobal('chrome', chrome);
+
+    const armedTabs = new Set<number>();
+    vi.doMock('./cdp', () => ({
+      registerListeners: vi.fn(),
+      registerFrameTracking: vi.fn(),
+      ensureAttached: vi.fn(async () => {}),
+      hasActiveNetworkCapture: vi.fn((tabId: number) => armedTabs.has(tabId)),
+      hasAnyActiveNetworkCapture: vi.fn(() => armedTabs.size > 0),
+      startNetworkCapture: vi.fn(async (tabId: number) => { armedTabs.add(tabId); }),
+      readNetworkCapture: vi.fn(async () => []),
+      detach: vi.fn(async (tabId: number) => { armedTabs.delete(tabId); }),
+    }));
+
+    const mod = await import('./background');
+    const goofishSession = 'site:goofish:reload-gap-guard';
+
+    // Start capture on an ephemeral session; once start returns, activeCommandCounts is 0.
+    const startRes = await mod.__test__.handleCommand({
+      id: 'reload-gap-start',
+      action: 'network-capture-start',
+      surface: 'adapter',
+      session: goofishSession,
+      siteSession: 'ephemeral',
+      tabPlacement: 'existing-window',
+      pattern: '/h5/mtop.taobao.idle.pc.detail/1.0/',
+    });
+    expect(startRes).toMatchObject({ ok: true, page: 'target-95' });
+
+    // Calling runtime.reload in the gap between capture-start and goto/read MUST be rejected.
+    const busyWhileArmed = await mod.__test__.handleCommand({
+      id: 'reload-during-capture-gap',
+      action: 'chrome-call',
+      chromeMethod: 'runtime.reload',
+    });
+    expect(busyWhileArmed).toMatchObject({ ok: false, errorCode: 'extension_reload_busy' });
+    expect(reload).not.toHaveBeenCalled();
+
+    // Even if capture is detached before close-window, the active ephemeral lease still blocks reload.
+    armedTabs.delete(95);
+    const busyWhileEphemeral = await mod.__test__.handleCommand({
+      id: 'reload-during-ephemeral-gap',
+      action: 'chrome-call',
+      chromeMethod: 'runtime.reload',
+    });
+    expect(busyWhileEphemeral).toMatchObject({ ok: false, errorCode: 'extension_reload_busy' });
+
+    // Releasing the ephemeral lease clears the guard, unless a persistent session still has armed capture.
+    const closeRes = await mod.__test__.handleCommand({
+      id: 'reload-gap-close',
+      action: 'close-window',
+      surface: 'adapter',
+      session: goofishSession,
+      siteSession: 'ephemeral',
+      tabPlacement: 'existing-window',
+    });
+    expect(closeRes.ok).toBe(true);
+
+    // Persistent session with armed capture also blocks runtime.reload until capture clears.
+    const persistentStart = await mod.__test__.handleCommand({
+      id: 'persistent-capture-start',
+      action: 'network-capture-start',
+      surface: 'adapter',
+      session: 'site:qn:order',
+      siteSession: 'persistent',
+      tabPlacement: 'existing-window',
+      pattern: '/api/',
+    });
+    expect(persistentStart.ok).toBe(true);
+    const busyWhilePersistentCapture = await mod.__test__.handleCommand({
+      id: 'reload-during-persistent-capture',
+      action: 'chrome-call',
+      chromeMethod: 'runtime.reload',
+    });
+    expect(busyWhilePersistentCapture).toMatchObject({ ok: false, errorCode: 'extension_reload_busy' });
+
+    // Once persistent capture clears and no ephemeral/in-flight work remains, runtime.reload succeeds.
+    armedTabs.clear();
+    const okReload = await mod.__test__.handleCommand({
+      id: 'reload-when-idle',
+      action: 'chrome-call',
+      chromeMethod: 'runtime.reload',
+    });
+    expect(okReload).toMatchObject({ ok: true, data: { reloading: true } });
   });
 });
