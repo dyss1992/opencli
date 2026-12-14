@@ -4014,6 +4014,257 @@ describe('background tab isolation', () => {
     expect(detachMock).not.toHaveBeenCalled();
   });
 
+  it('waits for new loading when navigating to the same URL on an already-loading tab with armed capture (event, 100ms poll, and pre-existing loading snapshot)', async () => {
+    for (const mode of ['event-stale-complete', 'poll-stale-complete', 'preexisting-loading-past-100ms'] as const) {
+      vi.resetModules();
+      const { chrome, tabs } = createChromeMock();
+      tabs.splice(
+        0,
+        tabs.length,
+        { id: 81, windowId: 1, url: 'https://www.goofish.com/item?id=555555', title: 'Same Item', active: true, status: 'complete', groupId: -1 },
+      );
+      const updatedListeners: Array<(id: number, info: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => void> = [];
+      chrome.tabs.onUpdated = {
+        addListener: vi.fn((fn) => { updatedListeners.push(fn); }),
+        removeListener: vi.fn((fn) => {
+          const idx = updatedListeners.indexOf(fn);
+          if (idx >= 0) updatedListeners.splice(idx, 1);
+        }),
+      };
+      let newLoadFinished = false;
+      const triggerMock = vi.fn(async (tabId: number) => {
+        const tab = tabs.find(t => t.id === tabId)!;
+        if (mode === 'event-stale-complete') {
+          // Old loading page finishes immediately and emits a stale same-URL complete event.
+          tab.status = 'complete';
+          for (const listener of [...updatedListeners]) {
+            listener(tabId, { status: 'complete', url: tab.url }, tab as chrome.tabs.Tab);
+          }
+        } else if (mode === 'poll-stale-complete') {
+          // Old loading page transitions to complete silently without firing onUpdated;
+          // the 100ms checkTimer must NOT treat that stale complete as the new load.
+          tab.status = 'complete';
+        } else {
+          // Old page remains 'loading' across the 100ms checkTimer, then finishes at 120ms.
+          // checkTimer must NOT treat the pre-existing 'loading' snapshot as new-load start.
+          setTimeout(() => {
+            tab.status = 'complete';
+            for (const listener of [...updatedListeners]) {
+              listener(tabId, { status: 'complete', url: tab.url }, tab as chrome.tabs.Tab);
+            }
+          }, 120);
+        }
+        // New navigation starts at 140ms and finishes at 160ms.
+        setTimeout(() => {
+          tab.status = 'loading';
+          for (const listener of [...updatedListeners]) {
+            listener(tabId, { status: 'loading' }, tab as chrome.tabs.Tab);
+          }
+          setTimeout(() => {
+            tab.status = 'complete';
+            newLoadFinished = true;
+            for (const listener of [...updatedListeners]) {
+              listener(tabId, { status: 'complete', url: tab.url }, tab as chrome.tabs.Tab);
+            }
+          }, 20);
+        }, 140);
+        return tab;
+      });
+      if (mode === 'preexisting-loading-past-100ms') {
+        Object.assign(chrome.tabs, { reload: triggerMock });
+      } else {
+        // Test the tabs.update fallback path (no chrome.tabs.reload available).
+        chrome.tabs.update = triggerMock as unknown as typeof chrome.tabs.update;
+      }
+      Object.assign(chrome.windows, {
+        getAll: vi.fn(async () => [{ id: 1, type: 'normal', focused: false, state: 'normal' }]),
+      });
+      vi.stubGlobal('chrome', chrome);
+
+      const armedTabs = new Set<number>();
+      const detachMock = vi.fn(async () => {});
+      vi.doMock('./cdp', () => ({
+        registerListeners: vi.fn(),
+        registerFrameTracking: vi.fn(),
+        ensureAttached: vi.fn(async () => {}),
+        hasActiveNetworkCapture: vi.fn((tabId: number) => armedTabs.has(tabId)),
+        hasAnyActiveNetworkCapture: vi.fn(() => armedTabs.size > 0),
+        startNetworkCapture: vi.fn(async (tabId: number) => { armedTabs.add(tabId); }),
+        readNetworkCapture: vi.fn(async () => []),
+        detach: detachMock,
+      }));
+
+      const mod = await import('./background');
+      const session = `site:goofish:loading-same-url:${mode}`;
+
+      const startRes = await mod.__test__.handleCommand({
+        id: `start-${mode}`,
+        action: 'network-capture-start',
+        surface: 'adapter',
+        session,
+        siteSession: 'ephemeral',
+        tabPlacement: 'existing-window',
+        pattern: '/h5/mtop.taobao.idle.pc.detail/1.0/',
+      });
+      expect(startRes).toMatchObject({ ok: true, page: 'target-81' });
+
+      // Old page is still loading the same URL when navigate() is invoked.
+      tabs[0].status = 'loading';
+
+      const navRes = await mod.__test__.handleCommand({
+        id: `nav-${mode}`,
+        action: 'navigate',
+        surface: 'adapter',
+        session,
+        siteSession: 'ephemeral',
+        tabPlacement: 'existing-window',
+        page: 'target-81',
+        url: 'https://www.goofish.com/item?id=555555',
+      });
+      expect(newLoadFinished).toBe(true);
+      expect(navRes).toMatchObject({ ok: true, page: 'target-81', data: { timedOut: false } });
+      expect(triggerMock).toHaveBeenCalledTimes(1);
+      expect(updatedListeners).toHaveLength(0);
+      expect(detachMock).not.toHaveBeenCalled();
+    }
+  });
+
+  it('handles fast completion, redirect, and timeout cleanup for same-URL navigation on an already-loading tab with armed capture', async () => {
+    const { chrome, tabs } = createChromeMock();
+    tabs.splice(
+      0,
+      tabs.length,
+      { id: 82, windowId: 1, url: 'https://www.goofish.com/item?id=666666', title: 'Same Item', active: true, status: 'complete', groupId: -1 },
+    );
+    const updatedListeners: Array<(id: number, info: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => void> = [];
+    chrome.tabs.onUpdated = {
+      addListener: vi.fn((fn) => { updatedListeners.push(fn); }),
+      removeListener: vi.fn((fn) => {
+        const idx = updatedListeners.indexOf(fn);
+        if (idx >= 0) updatedListeners.splice(idx, 1);
+      }),
+    };
+    const reloadMock = vi.fn(async (tabId: number) => {
+      const tab = tabs.find(t => t.id === tabId)!;
+      tab.status = 'loading';
+      for (const listener of [...updatedListeners]) {
+        listener(tabId, { status: 'loading' }, tab as chrome.tabs.Tab);
+      }
+      tab.status = 'complete';
+      for (const listener of [...updatedListeners]) {
+        listener(tabId, { status: 'complete', url: tab.url }, tab as chrome.tabs.Tab);
+      }
+    });
+    Object.assign(chrome.tabs, { reload: reloadMock });
+    Object.assign(chrome.windows, {
+      getAll: vi.fn(async () => [{ id: 1, type: 'normal', focused: false, state: 'normal' }]),
+    });
+    vi.stubGlobal('chrome', chrome);
+
+    const armedTabs = new Set<number>();
+    const detachMock = vi.fn(async () => {});
+    vi.doMock('./cdp', () => ({
+      registerListeners: vi.fn(),
+      registerFrameTracking: vi.fn(),
+      ensureAttached: vi.fn(async () => {}),
+      hasActiveNetworkCapture: vi.fn((tabId: number) => armedTabs.has(tabId)),
+      hasAnyActiveNetworkCapture: vi.fn(() => armedTabs.size > 0),
+      startNetworkCapture: vi.fn(async (tabId: number) => { armedTabs.add(tabId); }),
+      readNetworkCapture: vi.fn(async () => []),
+      detach: detachMock,
+    }));
+
+    const mod = await import('./background');
+    const session = 'site:goofish:loading-same-url-lifecycle';
+
+    const startRes = await mod.__test__.handleCommand({
+      id: 'loading-lifecycle-start',
+      action: 'network-capture-start',
+      surface: 'adapter',
+      session,
+      siteSession: 'ephemeral',
+      tabPlacement: 'existing-window',
+      pattern: '/h5/mtop.taobao.idle.pc.detail/1.0/',
+    });
+    expect(startRes).toMatchObject({ ok: true, page: 'target-82' });
+
+    // 1. Fast completion during trigger while tab was previously loading.
+    tabs[0].status = 'loading';
+    const fastRes = await mod.__test__.handleCommand({
+      id: 'loading-lifecycle-fast',
+      action: 'navigate',
+      surface: 'adapter',
+      session,
+      siteSession: 'ephemeral',
+      tabPlacement: 'existing-window',
+      page: 'target-82',
+      url: 'https://www.goofish.com/item?id=666666',
+    });
+    expect(fastRes).toMatchObject({ ok: true, page: 'target-82', data: { timedOut: false } });
+    expect(reloadMock).toHaveBeenCalledWith(82);
+    expect(updatedListeners).toHaveLength(0);
+
+    // 2. Redirect to a different URL resolves immediately even without a 'loading' event.
+    tabs[0].status = 'loading';
+    reloadMock.mockImplementationOnce(async (tabId: number) => {
+      const tab = tabs.find(t => t.id === tabId)!;
+      tab.url = 'https://www.goofish.com/login?redirect=item';
+      tab.status = 'complete';
+      for (const listener of [...updatedListeners]) {
+        listener(tabId, { status: 'complete', url: tab.url }, tab as chrome.tabs.Tab);
+      }
+    });
+    const redirectRes = await mod.__test__.handleCommand({
+      id: 'loading-lifecycle-redirect',
+      action: 'navigate',
+      surface: 'adapter',
+      session,
+      siteSession: 'ephemeral',
+      tabPlacement: 'existing-window',
+      page: 'target-82',
+      url: 'https://www.goofish.com/item?id=666666',
+    });
+    expect(redirectRes).toMatchObject({
+      ok: true,
+      page: 'target-82',
+      data: { url: 'https://www.goofish.com/login?redirect=item', timedOut: false },
+    });
+    expect(updatedListeners).toHaveLength(0);
+
+    // 3. Timeout cleanup when tab stays in pre-existing loading / stale complete and never starts a new load.
+    tabs[0].url = 'https://www.goofish.com/item?id=666666';
+    tabs[0].status = 'loading';
+    reloadMock.mockImplementationOnce(async () => {
+      // Tab remains in its pre-existing 'loading' state past 100ms, then finishes old load at 200ms.
+      setTimeout(() => {
+        tabs[0].status = 'complete';
+        for (const listener of [...updatedListeners]) {
+          listener(82, { status: 'complete', url: tabs[0].url }, tabs[0] as chrome.tabs.Tab);
+        }
+      }, 200);
+    });
+    vi.useFakeTimers();
+    try {
+      const timeoutPromise = mod.__test__.handleCommand({
+        id: 'loading-lifecycle-timeout',
+        action: 'navigate',
+        surface: 'adapter',
+        session,
+        siteSession: 'ephemeral',
+        tabPlacement: 'existing-window',
+        page: 'target-82',
+        url: 'https://www.goofish.com/item?id=666666',
+      });
+      await vi.advanceTimersByTimeAsync(15_100);
+      const timeoutRes = await timeoutPromise;
+      expect(timeoutRes).toMatchObject({ ok: true, page: 'target-82', data: { timedOut: true } });
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(updatedListeners).toHaveLength(0);
+    expect(detachMock).not.toHaveBeenCalled();
+  });
+
   it('protects active ephemeral and persistent sessions across bidirectional startup, interleaved release, follow-up page calls, and bounded repeated runs', async () => {
     const { chrome, tabs } = createChromeMock();
     tabs.splice(

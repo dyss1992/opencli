@@ -2289,12 +2289,15 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
   const beforeNormalized = normalizeUrlForComparison(beforeTab.url);
   const targetUrl = cmd.url;
   const hasArmedCaptureOnTab = hasActiveNetworkCapture(tabId);
-  const isSameUrl = beforeTab.status === 'complete' && isTargetUrl(beforeTab.url, targetUrl);
+  const isSameUrl = isTargetUrl(beforeTab.url, targetUrl);
+  const canSkipNavigation = isSameUrl && beforeTab.status === 'complete' && !hasArmedCaptureOnTab;
+  const requireFreshSameUrlLoad = isSameUrl && hasArmedCaptureOnTab;
+  const canInferStartFromLoadingSnapshot = beforeTab.status === 'complete' || beforeTab.status === 'unloaded';
 
   // Fast-path: tab is already at the target URL and fully loaded.
   // Never skip navigation when network capture is armed on this tab: the caller
   // explicitly armed capture before goto() to observe a fresh load of this URL.
-  if (isSameUrl && !hasArmedCaptureOnTab) {
+  if (canSkipNavigation) {
     return pageScopedResult(cmd.id, tabId, { title: beforeTab.title, url: beforeTab.url, timedOut: false });
   }
 
@@ -2325,7 +2328,7 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
   // flows) keep a stale attach state across navigation and the next
   // Runtime.evaluate fails with "Inspected target navigated or closed".
   const releaseAfterNavigation = !hasArmedCaptureOnTab;
-  let reloadStarted = !isSameUrl;
+  let reloadStarted = !requireFreshSameUrlLoad;
   let completedDuringTrigger = false;
   let onUpdatedDone: (() => void) | null = null;
   const isNavigationDone = (url: string | undefined): boolean => {
@@ -2339,9 +2342,10 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
     }
     const url = updatedTab?.url ?? info.url;
     if (info.status === 'complete' && isNavigationDone(url)) {
-      // For a forced same-URL reload, ignore stale pre-reload 'complete' events
-      // for the same URL until this reload has observed 'loading' (or a
-      // redirect to a different URL proves the new navigation started).
+      // For a forced same-URL navigation with capture armed, ignore stale
+      // pre-navigation 'complete' events for the same URL until this navigation
+      // has observed 'loading' (or a redirect to a different URL proves the new
+      // navigation started).
       if (!reloadStarted && normalizeUrlForComparison(url) === beforeNormalized) {
         return;
       }
@@ -2353,7 +2357,7 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
   chrome.tabs.onUpdated.addListener(navListener);
   try {
     const reloadTabs = (chrome.tabs as unknown as { reload?: (id: number) => Promise<void> }).reload;
-    if (isSameUrl && typeof reloadTabs === 'function') {
+    if (requireFreshSameUrlLoad && typeof reloadTabs === 'function') {
       await reloadTabs(tabId);
     } else {
       await chrome.tabs.update(tabId, { url: targetUrl });
@@ -2387,13 +2391,17 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
       onUpdatedDone = finish;
 
       // Also check if the tab already navigated (e.g. instant cache hit).
-      // For a forced same-URL reload, only trust a same-URL 'complete' state
-      // after observing this reload start ('loading' or URL change).
+      // For a forced same-URL navigation with capture armed, only trust a
+      // same-URL 'complete' state after observing this navigation start
+      // ('loading' or URL change). Never treat a pre-existing 'loading'
+      // snapshot from before trigger as evidence that the new load began.
       checkTimer = setTimeout(async () => {
         try {
           const currentTab = await chrome.tabs.get(tabId);
           if (currentTab.status === 'loading') {
-            reloadStarted = true;
+            if (canInferStartFromLoadingSnapshot) {
+              reloadStarted = true;
+            }
             return;
           }
           if (currentTab.status === 'complete' && isNavigationDone(currentTab.url)) {

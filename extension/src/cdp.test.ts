@@ -551,6 +551,31 @@ describe('cdp network capture survives forced re-attach', () => {
     expect(mod.hasActiveNetworkCapture(1)).toBe(true);
     expect(mock.networkEnableCount()).toBeGreaterThan(enablesAfterStart);
   });
+
+  it('re-arms proactive TTL expiry for a network capture restored across a forced re-attach', async () => {
+    vi.useFakeTimers();
+    try {
+      const mock = createReattachMock();
+      vi.stubGlobal('chrome', mock.chrome);
+
+      const mod = await import('./cdp');
+      mod.registerListeners();
+
+      await mod.startNetworkCapture(1);
+      await vi.advanceTimersByTimeAsync(60_000);
+
+      mock.failNextHealthCheck();
+      await mod.ensureAttached(1);
+      mock.chrome.debugger.sendCommand.mockClear();
+
+      // Advance past the remaining TTL in complete silence; expiry must fire proactively.
+      await vi.advanceTimersByTimeAsync(mod.CDP_NETWORK_CAPTURE_IDLE_TTL_MS - 60_000 + 1_000);
+      expect(mock.chrome.debugger.sendCommand).toHaveBeenCalledWith({ tabId: 1 }, 'Network.disable');
+      expect(mod.hasActiveNetworkCapture(1)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('cdp network capture correctness', () => {
@@ -756,7 +781,7 @@ describe('cdp network capture correctness', () => {
     });
   });
 
-  it('auto-expires idle network captures after TTL, refreshes on read, and supports explicit stop', async () => {
+  it('proactively expires idle network captures after TTL even in complete silence, refreshes on read, and prevents stale timers from clearing newer captures', async () => {
     vi.useFakeTimers();
     try {
       const mock = createNetworkMock();
@@ -770,23 +795,31 @@ describe('cdp network capture correctness', () => {
       const mod = await import('./cdp');
       mod.registerListeners();
       await mod.startNetworkCapture(1, 'api.example');
+      await mock.fire('Network.requestWillBeSent', {
+        requestId: 'before-expiry',
+        request: { url: 'https://api.example/initial', method: 'GET' },
+      });
       expect(mod.hasActiveNetworkCapture(1)).toBe(true);
       expect(mod.hasAnyActiveNetworkCapture()).toBe(true);
 
-      // Reading before TTL refreshes the activity window.
+      // Reading before TTL refreshes the activity window and reschedules expiry.
       await vi.advanceTimersByTimeAsync(mod.CDP_NETWORK_CAPTURE_IDLE_TTL_MS - 30_000);
       expect(mod.hasActiveNetworkCapture(1)).toBe(true);
       await mod.readNetworkCapture(1, true);
+      sendCommandSpy.mockClear();
 
+      // Advance past the original start TTL, still within the refreshed window: must NOT disable.
       await vi.advanceTimersByTimeAsync(mod.CDP_NETWORK_CAPTURE_IDLE_TTL_MS - 30_000);
+      expect(sendCommandSpy).not.toHaveBeenCalledWith({ tabId: 1 }, 'Network.disable');
       expect(mod.hasActiveNetworkCapture(1)).toBe(true);
       expect(mod.hasAnyActiveNetworkCapture()).toBe(true);
 
-      // Crossing TTL without activity auto-expires the capture and disables Network domain.
-      await vi.advanceTimersByTimeAsync(mod.CDP_NETWORK_CAPTURE_IDLE_TTL_MS + 1_000);
+      // Crossing TTL in complete silence must proactively release capture and disable Network domain
+      // BEFORE any query function (hasActiveNetworkCapture / readNetworkCapture) is called.
+      await vi.advanceTimersByTimeAsync(30_000 + 1_000);
+      expect(sendCommandSpy).toHaveBeenCalledWith({ tabId: 1 }, 'Network.disable');
       expect(mod.hasActiveNetworkCapture(1)).toBe(false);
       expect(mod.hasAnyActiveNetworkCapture()).toBe(false);
-      expect(sendCommandSpy).toHaveBeenCalledWith({ tabId: 1 }, 'Network.disable');
 
       // Requests arriving after expiry must not accumulate.
       await mock.fire('Network.requestWillBeSent', {
@@ -795,12 +828,48 @@ describe('cdp network capture correctness', () => {
       });
       expect(await mod.readNetworkCapture(1)).toEqual([]);
 
-      // Explicit stopNetworkCapture also clears active capture immediately.
-      await mod.startNetworkCapture(1, 'api.example');
+      // Restarting capture resets the timer: the old capture's timer must NOT clear the new capture.
+      await mod.startNetworkCapture(1, 'api.v1');
+      await vi.advanceTimersByTimeAsync(mod.CDP_NETWORK_CAPTURE_IDLE_TTL_MS - 60_000);
+      await mod.startNetworkCapture(1, 'api.v2');
+      sendCommandSpy.mockClear();
+
+      await mock.fire('Network.requestWillBeSent', {
+        requestId: 'v2-req',
+        request: { url: 'https://api.v2/data', method: 'GET' },
+      });
+      // Cross the old capture's original deadline (60s left -> advance 90s).
+      await vi.advanceTimersByTimeAsync(90_000);
+      expect(sendCommandSpy).not.toHaveBeenCalledWith({ tabId: 1 }, 'Network.disable');
       expect(mod.hasActiveNetworkCapture(1)).toBe(true);
+      expect(await mod.readNetworkCapture(1)).toHaveLength(1);
+
+      // Explicit stopNetworkCapture cancels its timer so a subsequent capture is unaffected.
       mod.stopNetworkCapture(1);
+      expect(sendCommandSpy).toHaveBeenCalledWith({ tabId: 1 }, 'Network.disable');
       expect(mod.hasActiveNetworkCapture(1)).toBe(false);
       expect(mod.hasAnyActiveNetworkCapture()).toBe(false);
+
+      sendCommandSpy.mockClear();
+      await vi.advanceTimersByTimeAsync(60_000);
+      await mod.startNetworkCapture(1, 'api.v3');
+      sendCommandSpy.mockClear();
+      // Advance past previous capture's deadline without reaching v3's TTL.
+      await vi.advanceTimersByTimeAsync(mod.CDP_NETWORK_CAPTURE_IDLE_TTL_MS - 30_000);
+      expect(sendCommandSpy).not.toHaveBeenCalledWith({ tabId: 1 }, 'Network.disable');
+      expect(mod.hasActiveNetworkCapture(1)).toBe(true);
+
+      // Once v3 crosses its own TTL in silence, it proactively disables Network domain.
+      await vi.advanceTimersByTimeAsync(31_000);
+      expect(sendCommandSpy).toHaveBeenCalledWith({ tabId: 1 }, 'Network.disable');
+      expect(mod.hasActiveNetworkCapture(1)).toBe(false);
+
+      // Detach / tab removal cancels pending expiry timers so no stray Network.disable fires later.
+      await mod.startNetworkCapture(1, 'api.v4');
+      sendCommandSpy.mockClear();
+      await mod.detach(1);
+      await vi.advanceTimersByTimeAsync(mod.CDP_NETWORK_CAPTURE_IDLE_TTL_MS + 10_000);
+      expect(sendCommandSpy).not.toHaveBeenCalledWith({ tabId: 1 }, 'Network.disable');
     } finally {
       vi.useRealTimers();
     }
