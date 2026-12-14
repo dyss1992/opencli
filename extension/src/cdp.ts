@@ -220,6 +220,11 @@ export async function ensureAttached(tabId: number, aggressiveRetry: boolean = f
     } catch { /* tab gone */ }
     console.warn(`[opencli] attach failed for tab ${tabId}: url=${finalUrl}, windowId=${finalWindowId}, error=${lastError}`);
 
+    if (preservedNetworkCapture && networkCaptures.get(tabId) === preservedNetworkCapture) {
+      clearNetworkCaptureExpiryTimer(preservedNetworkCapture);
+      networkCaptures.delete(tabId);
+    }
+
     const hint = lastError.includes('chrome-extension://')
       ? '. Tip: another Chrome extension may be interfering — try disabling other extensions'
       : '';
@@ -239,25 +244,48 @@ export async function ensureAttached(tabId: number, aggressiveRetry: boolean = f
     // Some pages may not need explicit enable
   }
 
-  // Restore network capture that the re-attach (detach + onDetach) tore down.
-  // The detach always disables the CDP Network domain, so re-enable it and put
-  // the accumulated capture state back unconditionally. Done last (after the
-  // awaits above) so it wins over the onDetach handler's delete, which fires
-  // while those awaits yield to the event loop.
+  // Restore network capture across forced re-attach. Active chrome.debugger.detach()
+  // in Chromium disables the CDP Network domain without emitting onDetach (whereas
+  // external detach / mocks may emit onDetach and remove the Map entry). Handle
+  // both Map-empty and original-entry-still-present cases, compute remaining TTL
+  // from post-await time against lastActivityAt, protect any newer capture that
+  // replaced the preserved one, and clear residual state on expiry or failure.
   if (preservedNetworkCapture) {
     clearNetworkCaptureExpiryTimer(preservedNetworkCapture);
-    const now = Date.now();
-    if (now - preservedNetworkCapture.lastActivityAt < CDP_NETWORK_CAPTURE_IDLE_TTL_MS) {
-      try {
-        await sendDebuggerCommand({ tabId }, 'Network.enable');
-        if (!networkCaptures.has(tabId)) {
-          networkCaptures.set(tabId, preservedNetworkCapture);
-          scheduleNetworkCaptureExpiry(tabId, preservedNetworkCapture, now);
+    const currentBeforeEnable = networkCaptures.get(tabId);
+    if (!currentBeforeEnable || currentBeforeEnable === preservedNetworkCapture) {
+      if (Date.now() - preservedNetworkCapture.lastActivityAt >= CDP_NETWORK_CAPTURE_IDLE_TTL_MS) {
+        if (currentBeforeEnable === preservedNetworkCapture) {
+          networkCaptures.delete(tabId);
         }
-      } catch {
-        clearNetworkCaptureExpiryTimer(preservedNetworkCapture);
-        // Leave capture cleared rather than arm a half-attached Network domain;
-        // the next start-capture re-arms cleanly.
+      } else {
+        try {
+          await sendDebuggerCommand({ tabId }, 'Network.enable');
+          const currentAfterEnable = networkCaptures.get(tabId);
+          if (!currentAfterEnable || currentAfterEnable === preservedNetworkCapture) {
+            const afterNow = Date.now();
+            if (afterNow - preservedNetworkCapture.lastActivityAt >= CDP_NETWORK_CAPTURE_IDLE_TTL_MS) {
+              if (currentAfterEnable === preservedNetworkCapture) {
+                networkCaptures.delete(tabId);
+              }
+              if (attached.has(tabId)) {
+                void sendDebuggerCommand({ tabId }, 'Network.disable').catch(() => {});
+              }
+            } else {
+              if (!currentAfterEnable) {
+                networkCaptures.set(tabId, preservedNetworkCapture);
+              }
+              scheduleNetworkCaptureExpiry(tabId, preservedNetworkCapture, afterNow);
+            }
+          }
+        } catch {
+          clearNetworkCaptureExpiryTimer(preservedNetworkCapture);
+          if (networkCaptures.get(tabId) === preservedNetworkCapture) {
+            networkCaptures.delete(tabId);
+          }
+          // Leave capture cleared rather than arm a half-attached Network domain;
+          // the next start-capture re-arms cleanly.
+        }
       }
     }
   }

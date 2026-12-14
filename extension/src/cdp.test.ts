@@ -576,6 +576,158 @@ describe('cdp network capture survives forced re-attach', () => {
       vi.useRealTimers();
     }
   });
+
+  it('re-arms proactive TTL expiry across forced re-attach when active detach does not emit onDetach', async () => {
+    vi.useFakeTimers();
+    try {
+      const mock = createReattachMock();
+      vi.stubGlobal('chrome', mock.chrome);
+
+      const mod = await import('./cdp');
+      mod.registerListeners();
+
+      await mod.startNetworkCapture(1);
+      expect(mock.networkEnableCount()).toBe(1);
+      await vi.advanceTimersByTimeAsync(60_000);
+
+      // Chromium's active chrome.debugger.detach() closes the session without firing onDetach,
+      // leaving the original capture object in networkCaptures during re-attach.
+      mock.debuggerApi.detach.mockImplementationOnce(async () => {});
+      mock.failNextHealthCheck();
+      await mod.ensureAttached(1);
+      expect(mock.networkEnableCount()).toBe(2);
+      mock.chrome.debugger.sendCommand.mockClear();
+
+      // Advance to 301s total in complete silence; expiry must fire proactively before any status query.
+      await vi.advanceTimersByTimeAsync(mod.CDP_NETWORK_CAPTURE_IDLE_TTL_MS - 60_000 + 1_000);
+      expect(mock.chrome.debugger.sendCommand).toHaveBeenCalledWith({ tabId: 1 }, 'Network.disable');
+      expect(mod.hasActiveNetworkCapture(1)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('clears residual capture when Network.enable fails during forced re-attach without onDetach', async () => {
+    const mock = createReattachMock();
+    vi.stubGlobal('chrome', mock.chrome);
+
+    const mod = await import('./cdp');
+    mod.registerListeners();
+
+    await mod.startNetworkCapture(1);
+    mock.debuggerApi.detach.mockImplementationOnce(async () => {});
+    mock.failNextHealthCheck();
+    const baseSendCommand = mock.debuggerApi.sendCommand.getMockImplementation()!;
+    let failNextNetworkEnable = true;
+    mock.debuggerApi.sendCommand.mockImplementation(async (target: unknown, method: string, params?: any) => {
+      if (method === 'Network.enable' && failNextNetworkEnable) {
+        failNextNetworkEnable = false;
+        throw new Error('Network domain failed');
+      }
+      return baseSendCommand(target, method, params);
+    });
+
+    await mod.ensureAttached(1);
+    expect(mod.hasActiveNetworkCapture(1)).toBe(false);
+  });
+
+  it('clears residual capture and disables Network when TTL elapses during Network.enable without onDetach', async () => {
+    vi.useFakeTimers();
+    try {
+      const mock = createReattachMock();
+      vi.stubGlobal('chrome', mock.chrome);
+
+      const mod = await import('./cdp');
+      mod.registerListeners();
+
+      await mod.startNetworkCapture(1);
+      await vi.advanceTimersByTimeAsync(mod.CDP_NETWORK_CAPTURE_IDLE_TTL_MS - 1_000);
+
+      let resolveNetworkEnable!: () => void;
+      const networkEnableEntered = new Promise<void>((resolve) => {
+        const baseSendCommand = mock.debuggerApi.sendCommand.getMockImplementation()!;
+        let pauseNextNetworkEnable = true;
+        mock.debuggerApi.sendCommand.mockImplementation(async (target: unknown, method: string, params?: any) => {
+          if (method === 'Network.enable' && pauseNextNetworkEnable) {
+            pauseNextNetworkEnable = false;
+            resolve();
+            await new Promise<void>((done) => { resolveNetworkEnable = done; });
+            return {};
+          }
+          return baseSendCommand(target, method, params);
+        });
+      });
+
+      mock.debuggerApi.detach.mockImplementationOnce(async () => {});
+      mock.failNextHealthCheck();
+      const reattachPromise = mod.ensureAttached(1);
+      await networkEnableEntered;
+
+      // Cross TTL while Network.enable is still in flight.
+      await vi.advanceTimersByTimeAsync(2_000);
+      mock.chrome.debugger.sendCommand.mockClear();
+      resolveNetworkEnable();
+      await reattachPromise;
+
+      expect(mock.chrome.debugger.sendCommand).toHaveBeenCalledWith({ tabId: 1 }, 'Network.disable');
+      expect(mod.hasActiveNetworkCapture(1)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('protects a newer capture installed while forced re-attach is restoring an older capture', async () => {
+    vi.useFakeTimers();
+    try {
+      const mock = createReattachMock();
+      vi.stubGlobal('chrome', mock.chrome);
+
+      const mod = await import('./cdp');
+      mod.registerListeners();
+
+      await mod.startNetworkCapture(1, 'api.old');
+      await vi.advanceTimersByTimeAsync(60_000);
+
+      let resolveOldEnable!: () => void;
+      const oldEnableEntered = new Promise<void>((resolve) => {
+        const baseSendCommand = mock.debuggerApi.sendCommand.getMockImplementation()!;
+        let pauseNextNetworkEnable = true;
+        mock.debuggerApi.sendCommand.mockImplementation(async (target: unknown, method: string, params?: any) => {
+          if (method === 'Network.enable' && pauseNextNetworkEnable) {
+            pauseNextNetworkEnable = false;
+            resolve();
+            await new Promise<void>((done) => { resolveOldEnable = done; });
+            return {};
+          }
+          return baseSendCommand(target, method, params);
+        });
+      });
+
+      mock.debuggerApi.detach.mockImplementationOnce(async () => {});
+      mock.failNextHealthCheck();
+      const reattachPromise = mod.ensureAttached(1);
+      await oldEnableEntered;
+
+      // A newer capture replaces the older one while the old restore's Network.enable is pending.
+      await mod.startNetworkCapture(1, 'api.new');
+      mock.chrome.debugger.sendCommand.mockClear();
+
+      resolveOldEnable();
+      await reattachPromise;
+
+      // Advance past the old capture's 300s deadline without reaching the new capture's TTL.
+      await vi.advanceTimersByTimeAsync(mod.CDP_NETWORK_CAPTURE_IDLE_TTL_MS - 60_000 + 1_000);
+      expect(mock.chrome.debugger.sendCommand).not.toHaveBeenCalledWith({ tabId: 1 }, 'Network.disable');
+      expect(mod.hasActiveNetworkCapture(1)).toBe(true);
+
+      // Once the new capture reaches its own TTL in silence, it expires proactively.
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(mock.chrome.debugger.sendCommand).toHaveBeenCalledWith({ tabId: 1 }, 'Network.disable');
+      expect(mod.hasActiveNetworkCapture(1)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('cdp network capture correctness', () => {

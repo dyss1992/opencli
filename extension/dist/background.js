@@ -270,6 +270,10 @@ async function ensureAttached(tabId, aggressiveRetry = false) {
     } catch {
     }
     console.warn(`[opencli] attach failed for tab ${tabId}: url=${finalUrl}, windowId=${finalWindowId}, error=${lastError}`);
+    if (preservedNetworkCapture && networkCaptures.get(tabId) === preservedNetworkCapture) {
+      clearNetworkCaptureExpiryTimer(preservedNetworkCapture);
+      networkCaptures.delete(tabId);
+    }
     const hint = lastError.includes("chrome-extension://") ? ". Tip: another Chrome extension may be interfering — try disabling other extensions" : "";
     throw new Error(`attach failed: ${lastError}${hint}`);
   }
@@ -284,16 +288,39 @@ async function ensureAttached(tabId, aggressiveRetry = false) {
   }
   if (preservedNetworkCapture) {
     clearNetworkCaptureExpiryTimer(preservedNetworkCapture);
-    const now = Date.now();
-    if (now - preservedNetworkCapture.lastActivityAt < CDP_NETWORK_CAPTURE_IDLE_TTL_MS) {
-      try {
-        await sendDebuggerCommand({ tabId }, "Network.enable");
-        if (!networkCaptures.has(tabId)) {
-          networkCaptures.set(tabId, preservedNetworkCapture);
-          scheduleNetworkCaptureExpiry(tabId, preservedNetworkCapture, now);
+    const currentBeforeEnable = networkCaptures.get(tabId);
+    if (!currentBeforeEnable || currentBeforeEnable === preservedNetworkCapture) {
+      if (Date.now() - preservedNetworkCapture.lastActivityAt >= CDP_NETWORK_CAPTURE_IDLE_TTL_MS) {
+        if (currentBeforeEnable === preservedNetworkCapture) {
+          networkCaptures.delete(tabId);
         }
-      } catch {
-        clearNetworkCaptureExpiryTimer(preservedNetworkCapture);
+      } else {
+        try {
+          await sendDebuggerCommand({ tabId }, "Network.enable");
+          const currentAfterEnable = networkCaptures.get(tabId);
+          if (!currentAfterEnable || currentAfterEnable === preservedNetworkCapture) {
+            const afterNow = Date.now();
+            if (afterNow - preservedNetworkCapture.lastActivityAt >= CDP_NETWORK_CAPTURE_IDLE_TTL_MS) {
+              if (currentAfterEnable === preservedNetworkCapture) {
+                networkCaptures.delete(tabId);
+              }
+              if (attached.has(tabId)) {
+                void sendDebuggerCommand({ tabId }, "Network.disable").catch(() => {
+                });
+              }
+            } else {
+              if (!currentAfterEnable) {
+                networkCaptures.set(tabId, preservedNetworkCapture);
+              }
+              scheduleNetworkCaptureExpiry(tabId, preservedNetworkCapture, afterNow);
+            }
+          }
+        } catch {
+          clearNetworkCaptureExpiryTimer(preservedNetworkCapture);
+          if (networkCaptures.get(tabId) === preservedNetworkCapture) {
+            networkCaptures.delete(tabId);
+          }
+        }
       }
     }
   }
