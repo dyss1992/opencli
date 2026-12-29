@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "OpenCLI",
-  "version": "1.0.29.1",
-  "version_name": "1.0.29-bg-stack.1",
+  "version": "1.0.29.2",
+  "version_name": "1.0.29-bg-stack.2",
   "description": "Browser automation bridge for the OpenCLI CLI tool. Executes commands in Chrome tab leases via a local daemon.",
   "permissions": [
     "debugger",

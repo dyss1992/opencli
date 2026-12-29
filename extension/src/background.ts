@@ -599,10 +599,48 @@ function getOptionalExecutorFn<T extends (...args: never[]) => unknown>(name: st
   }
 }
 
-async function safeEnsureAttached(tabId: number): Promise<void> {
+function isTabBoundByAnyLease(tabId: number): boolean {
+  for (const lease of automationSessions.values()) {
+    if (!lease.owned && lease.preferredTabId === tabId) return true;
+  }
+  return false;
+}
+
+function isTabOwnedByAnyLease(tabId: number, excludeLeaseKey?: string): boolean {
+  for (const [key, lease] of automationSessions.entries()) {
+    if (excludeLeaseKey !== undefined && key === excludeLeaseKey) continue;
+    if (lease.owned && (lease.preferredTabId === tabId || lease.ownedTabIds.has(tabId))) return true;
+  }
+  return false;
+}
+
+function isTabOwnedForCdpAutomation(tabId: number): boolean {
+  if (isTabBoundByAnyLease(tabId)) return false;
+  return closingTabs.has(tabId) || isTabOwnedByAnyLease(tabId);
+}
+
+function setOwnedCdpFlags(tabId: number, enabled: boolean): void {
+  const setAutoAccept = getOptionalExecutorFn<(id: number, flag: boolean) => void>('setAutoAcceptBeforeUnload');
+  const setProtected = getOptionalExecutorFn<(id: number, flag: boolean) => void>('setOwnedTabProtection');
+  setAutoAccept?.(tabId, enabled);
+  setProtected?.(tabId, enabled);
+}
+
+function revokeOwnedCdpFlagsIfUnowned(tabId: number, excludeLeaseKey?: string): void {
+  if (isTabBoundByAnyLease(tabId) || !isTabOwnedByAnyLease(tabId, excludeLeaseKey)) {
+    setOwnedCdpFlags(tabId, false);
+  }
+}
+
+getOptionalExecutorFn<(predicate: ((tabId: number) => boolean) | null) => void>('setOwnedTabPredicate')?.(
+  (tabId) => isTabOwnedForCdpAutomation(tabId),
+);
+
+async function safeEnsureAttached(tabId: number, opts?: { autoAcceptBeforeUnload?: boolean }): Promise<void> {
   try {
-    const setAutoAccept = getOptionalExecutorFn<(id: number, enabled: boolean) => void>('setAutoAcceptBeforeUnload');
-    setAutoAccept?.(tabId, true);
+    if (opts?.autoAcceptBeforeUnload && isTabOwnedForCdpAutomation(tabId)) {
+      setOwnedCdpFlags(tabId, true);
+    }
     const ensureAttached = getOptionalExecutorFn<(tabId: number, aggressiveRetry?: boolean) => Promise<void>>('ensureAttached');
     if (ensureAttached) await ensureAttached(tabId, false);
   } catch {
@@ -629,12 +667,15 @@ async function closeTabQuietly(tabId: number, knownTab?: chrome.tabs.Tab | null)
   }
   const canAttachForBeforeUnload = !tab.discarded
     && tab.status !== 'unloaded'
-    && isSafeNavigationUrl(tab.url ?? '');
+    && isSafeNavigationUrl(tab.url ?? '')
+    && !isTabBoundByAnyLease(tabId);
+  const markedClosing = !closingTabs.has(tabId);
+  if (markedClosing) closingTabs.add(tabId);
   if (canAttachForBeforeUnload) {
     // Keep CDP attached across chrome.tabs.remove so cdp.ts auto-accepts
     // Page.javascriptDialogOpening (type === 'beforeunload') without showing a
     // blocking leave-confirmation modal.
-    await safeEnsureAttached(tabId);
+    await safeEnsureAttached(tabId, { autoAcceptBeforeUnload: true });
   } else {
     await safeDetach(tabId);
   }
@@ -642,6 +683,7 @@ async function closeTabQuietly(tabId: number, knownTab?: chrome.tabs.Tab | null)
   // closes can never remove the last surviving tab in the Chrome window.
   const liveSiblings = await chrome.tabs.query({ windowId: tab.windowId }).catch(() => []);
   if (liveSiblings.length <= 1 || !liveSiblings.some(other => other.id !== tabId)) {
+    if (markedClosing) closingTabs.delete(tabId);
     if (canAttachForBeforeUnload) await safeDetach(tabId);
     return;
   }
@@ -705,6 +747,7 @@ async function closeTabQuietly(tabId: number, knownTab?: chrome.tabs.Tab | null)
       }
     }
     chrome.tabs.onRemoved?.removeListener?.(onRemovedListener);
+    if (markedClosing) closingTabs.delete(tabId);
     if (stillAlive) {
       // Only detach when removal failed or the tab survived; successful removal
       // is cleaned up by tabs.onRemoved / debugger.onDetach without detaching
@@ -742,7 +785,9 @@ async function closeExistingWindowTab(tabId: number): Promise<void> {
       return;
     }
 
-    await safeEnsureAttached(tabId);
+    const markedClosing = !closingTabs.has(tabId);
+    if (markedClosing) closingTabs.add(tabId);
+    await safeEnsureAttached(tabId, { autoAcceptBeforeUnload: true });
     let settled = false;
     let checkTimer: ReturnType<typeof setTimeout> | null = null;
     let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
@@ -802,6 +847,7 @@ async function closeExistingWindowTab(tabId: number): Promise<void> {
       finishSettle();
     } finally {
       finishSettle();
+      if (markedClosing) closingTabs.delete(tabId);
       await safeDetach(tabId);
       identity.evictTab(tabId);
     }
@@ -929,6 +975,11 @@ async function removeLeaseSession(leaseKey: string): Promise<void> {
   automationSessions.delete(leaseKey);
   sessionOverrides.delete(leaseKey);
   scheduleIdleAlarm(leaseKey, IDLE_TIMEOUT_NONE);
+  if (existing) {
+    for (const id of getSessionTabIds(existing)) {
+      revokeOwnedCdpFlagsIfUnowned(id, leaseKey);
+    }
+  }
   await persistRuntimeState();
 }
 
@@ -2041,20 +2092,21 @@ function setLeaseSession(
   if (existing?.idleTimer) clearTimeout(existing.idleTimer);
   const timeout = getIdleTimeout(leaseKey);
   const built = makeSession(leaseKey, session);
-  if (built.owned) {
-    const setAutoAccept = getOptionalExecutorFn<(id: number, enabled: boolean) => void>('setAutoAcceptBeforeUnload');
-    const setProtected = getOptionalExecutorFn<(id: number, enabled: boolean) => void>('setOwnedTabProtection');
-    for (const id of built.ownedTabIds) {
-      setAutoAccept?.(id, true);
-      setProtected?.(id, true);
-    }
-  }
   automationSessions.set(leaseKey, {
     ...built,
     idleTimer: null,
     idleDeadlineAt: timeout <= 0 ? 0 : Date.now() + timeout,
     lastActivityAt: Date.now(),
   });
+  if (built.owned) {
+    for (const id of built.ownedTabIds) {
+      if (!isTabBoundByAnyLease(id)) {
+        setOwnedCdpFlags(id, true);
+      }
+    }
+  } else if (built.preferredTabId !== null) {
+    setOwnedCdpFlags(built.preferredTabId, false);
+  }
   void persistRuntimeState();
 }
 
@@ -2474,10 +2526,15 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
   let resolved: ResolvedTab | null = null;
   if (cmdTabId === undefined && getTabPlacement(leaseKey) === 'existing-window') {
     const existing = automationSessions.get(leaseKey);
+    // Bound user sessions must never adopt or sweep tabs in the user's window.
+    const canAdopt = !existing || (
+      existing.owned
+      && (existing.preferredTabId === null || await isTabBlankPage(existing.preferredTabId))
+    );
     const hasArmedCapture = existing?.preferredTabId !== null
       && existing?.preferredTabId !== undefined
       && hasActiveNetworkCapture(existing.preferredTabId);
-    if (!hasArmedCapture && (!existing || existing.preferredTabId === null || await isTabBlankPage(existing.preferredTabId))) {
+    if (canAdopt && !hasArmedCapture) {
       resolved = await withLeaseMutation(() => findAndAdoptExistingWindowTabUnlocked(leaseKey, cmd.url!));
     }
   }
@@ -2485,10 +2542,12 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
     resolved = await resolveTab(cmdTabId, leaseKey, undefined, cmd);
   }
   const tabId = resolved.tabId;
+  const resolvedSession = automationSessions.get(leaseKey);
+  const isOwnedNavigation = resolvedSession?.owned === true && !isTabBoundByAnyLease(tabId);
 
   const beforeTab = resolved.tab ?? await chrome.tabs.get(tabId);
-  if (getTabPlacement(leaseKey) === 'existing-window' && beforeTab.windowId !== undefined) {
-    const activeOwned = new Set<number>([tabId, ...(automationSessions.get(leaseKey)?.ownedTabIds ?? [])]);
+  if (isOwnedNavigation && getTabPlacement(leaseKey) === 'existing-window' && beforeTab.windowId !== undefined) {
+    const activeOwned = new Set<number>([tabId, ...resolvedSession.ownedTabIds]);
     await withLeaseMutation(() => sweepExtraIdleTabsInWindowUnlocked(leaseKey, beforeTab.windowId, activeOwned));
   }
   const beforeNormalized = normalizeUrlForComparison(beforeTab.url);
@@ -2506,21 +2565,29 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
     return pageScopedResult(cmd.id, tabId, { title: beforeTab.title, url: beforeTab.url, timedOut: false });
   }
 
-  // Ensure CDP is attached on live http(s) tabs before navigation so an adopted
-  // detached tab (e.g. Taobao publish.htm) has Page.javascriptDialogOpening
-  // active to auto-accept any beforeunload dialog raised by chrome.tabs.update.
-  if (
-    getTabPlacement(leaseKey) === 'existing-window'
-    && !beforeTab.discarded
-    && beforeTab.status !== 'unloaded'
-    && isSafeNavigationUrl(beforeTab.url ?? '')
-  ) {
-    await safeEnsureAttached(tabId);
+  // Only owned automation sessions auto-accept beforeunload dialogs across
+  // navigation; bound user tabs follow upstream v2.2.0 and never auto-consent.
+  if (isOwnedNavigation) {
+    if (
+      getTabPlacement(leaseKey) === 'existing-window'
+      && !beforeTab.discarded
+      && beforeTab.status !== 'unloaded'
+      && isSafeNavigationUrl(beforeTab.url ?? '')
+    ) {
+      await safeEnsureAttached(tabId, { autoAcceptBeforeUnload: true });
+    } else {
+      setOwnedCdpFlags(tabId, true);
+    }
+  } else {
+    setOwnedCdpFlags(tabId, false);
+    if (!hasArmedCaptureOnTab) {
+      await executor.detach(tabId);
+    }
   }
 
-  // Defer detach until navigation settles when the session is owned so the
-  // outgoing document's `beforeunload` dialog is auto-accepted via CDP.
-  const releaseAfterNavigation = !hasArmedCaptureOnTab;
+  // Defer detach until navigation settles for owned sessions so the outgoing
+  // document's `beforeunload` dialog is auto-accepted via CDP.
+  const releaseAfterNavigation = isOwnedNavigation && !hasArmedCaptureOnTab;
   let reloadStarted = !requireFreshSameUrlLoad;
   let completedDuringTrigger = false;
   let onUpdatedDone: (() => void) | null = null;
@@ -3513,6 +3580,7 @@ async function handleDialogCommand(cmd: Command, leaseKey: string): Promise<Resu
 
 async function handoffOwnedTab(leaseKey: string, session: TargetLease, tabId: number): Promise<string | undefined> {
   const pageId = await identity.resolveTargetId(tabId).catch(() => undefined);
+  revokeOwnedCdpFlagsIfUnowned(tabId, leaseKey);
   if (!isTabSharedWithOtherLease(leaseKey, tabId)) {
     await safeDetach(tabId);
   }

@@ -37,6 +37,16 @@ const openDialogs = new Map<number, TrackedDialogState>();
 const consoleBuffers = new Map<number, ConsoleMessageEntry[]>();
 const autoAcceptBeforeUnloadTabs = new Set<number>();
 const ownedProtectedTabs = new Set<number>();
+let ownedTabPredicate: ((tabId: number) => boolean) | null = null;
+
+/** Register a live ownership predicate checked before auto-accepting beforeunload or reviving discarded tabs. */
+export function setOwnedTabPredicate(predicate: ((tabId: number) => boolean) | null): void {
+  ownedTabPredicate = predicate;
+}
+
+function isLiveOwnedTab(tabId: number): boolean {
+  return ownedTabPredicate ? ownedTabPredicate(tabId) : true;
+}
 
 /** Mark an owned automation tab so beforeunload leave-confirmation dialogs are auto-accepted. */
 export function setAutoAcceptBeforeUnload(tabId: number, enabled: boolean): void {
@@ -247,7 +257,10 @@ function isDebuggableUrl(url?: string): boolean {
 // Checking a target must not reload a bound page or override Chrome's Memory Saver policy.
 // Owned automation tabs explicitly opted in via setOwnedTabProtection() are protected from
 // background discard and revived if Chrome already unloaded them.
-async function checkAttachTarget(tabId: number, reviveDiscarded: boolean = ownedProtectedTabs.has(tabId)): Promise<void> {
+async function checkAttachTarget(
+  tabId: number,
+  reviveDiscarded: boolean = ownedProtectedTabs.has(tabId) && isLiveOwnedTab(tabId),
+): Promise<void> {
   let tab: chrome.tabs.Tab;
   try {
     tab = await chrome.tabs.get(tabId);
@@ -1219,6 +1232,8 @@ export async function detach(tabId: number): Promise<void> {
   clearFrameTargetsForTab(tabId);
   openDialogs.delete(tabId);
   consoleBuffers.delete(tabId);
+  autoAcceptBeforeUnloadTabs.delete(tabId);
+  ownedProtectedTabs.delete(tabId);
   deleteNetworkCaptureState(tabId);
   if (!attached.has(tabId)) return;
   attached.delete(tabId);
@@ -1242,6 +1257,8 @@ export function registerListeners(): void {
       attached.delete(source.tabId);
       openDialogs.delete(source.tabId);
       consoleBuffers.delete(source.tabId);
+      autoAcceptBeforeUnloadTabs.delete(source.tabId);
+      ownedProtectedTabs.delete(source.tabId);
       deleteNetworkCaptureState(source.tabId);
       tabFrameContexts.delete(source.tabId);
       clearFrameTargetsForTab(source.tabId);
@@ -1252,7 +1269,7 @@ export function registerListeners(): void {
   // Invalidate attached cache when tab URL changes to non-debuggable,
   // and keep owned protected tabs shielded from browser auto-discarding.
   chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
-    if (ownedProtectedTabs.has(tabId) && attached.has(tabId) && tab?.autoDiscardable === true && typeof chrome.tabs.update === 'function') {
+    if (ownedProtectedTabs.has(tabId) && isLiveOwnedTab(tabId) && attached.has(tabId) && tab?.autoDiscardable === true && typeof chrome.tabs.update === 'function') {
       chrome.tabs.update(tabId, { autoDiscardable: false }).catch(() => {});
     }
     if (info.url && !isDebuggableUrl(info.url)) {
@@ -1264,7 +1281,7 @@ export function registerListeners(): void {
     if (!tabId) return;
     const eventParams = params as Record<string, any> | undefined;
     if (method === 'Page.javascriptDialogOpening') {
-      if (eventParams?.type === 'beforeunload' && autoAcceptBeforeUnloadTabs.has(tabId) && attached.has(tabId)) {
+      if (eventParams?.type === 'beforeunload' && autoAcceptBeforeUnloadTabs.has(tabId) && isLiveOwnedTab(tabId) && attached.has(tabId)) {
         const target: chrome.debugger.Debuggee = typeof (source as { targetId?: unknown }).targetId === 'string'
           ? ({ targetId: (source as { targetId: string }).targetId } as chrome.debugger.Debuggee)
           : { tabId };

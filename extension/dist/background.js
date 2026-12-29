@@ -187,6 +187,13 @@ const openDialogs = /* @__PURE__ */ new Map();
 const consoleBuffers = /* @__PURE__ */ new Map();
 const autoAcceptBeforeUnloadTabs = /* @__PURE__ */ new Set();
 const ownedProtectedTabs = /* @__PURE__ */ new Set();
+let ownedTabPredicate = null;
+function setOwnedTabPredicate(predicate) {
+  ownedTabPredicate = predicate;
+}
+function isLiveOwnedTab(tabId) {
+  return ownedTabPredicate ? ownedTabPredicate(tabId) : true;
+}
 function setAutoAcceptBeforeUnload(tabId, enabled) {
   if (enabled) {
     autoAcceptBeforeUnloadTabs.add(tabId);
@@ -314,7 +321,7 @@ function isDebuggableUrl$1(url) {
   if (!url) return true;
   return url.startsWith("http://") || url.startsWith("https://") || url === "about:blank" || url.startsWith("data:");
 }
-async function checkAttachTarget(tabId, reviveDiscarded = ownedProtectedTabs.has(tabId)) {
+async function checkAttachTarget(tabId, reviveDiscarded = ownedProtectedTabs.has(tabId) && isLiveOwnedTab(tabId)) {
   let tab;
   try {
     tab = await chrome.tabs.get(tabId);
@@ -1061,6 +1068,8 @@ async function detach(tabId) {
   clearFrameTargetsForTab(tabId);
   openDialogs.delete(tabId);
   consoleBuffers.delete(tabId);
+  autoAcceptBeforeUnloadTabs.delete(tabId);
+  ownedProtectedTabs.delete(tabId);
   deleteNetworkCaptureState(tabId);
   if (!attached.has(tabId)) return;
   attached.delete(tabId);
@@ -1086,6 +1095,8 @@ function registerListeners() {
       attached.delete(source.tabId);
       openDialogs.delete(source.tabId);
       consoleBuffers.delete(source.tabId);
+      autoAcceptBeforeUnloadTabs.delete(source.tabId);
+      ownedProtectedTabs.delete(source.tabId);
       deleteNetworkCaptureState(source.tabId);
       tabFrameContexts.delete(source.tabId);
       clearFrameTargetsForTab(source.tabId);
@@ -1094,7 +1105,7 @@ function registerListeners() {
     if (source.targetId) clearFrameTarget(source.targetId);
   });
   chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
-    if (ownedProtectedTabs.has(tabId) && attached.has(tabId) && tab?.autoDiscardable === true && typeof chrome.tabs.update === "function") {
+    if (ownedProtectedTabs.has(tabId) && isLiveOwnedTab(tabId) && attached.has(tabId) && tab?.autoDiscardable === true && typeof chrome.tabs.update === "function") {
       chrome.tabs.update(tabId, { autoDiscardable: false }).catch(() => {
       });
     }
@@ -1107,7 +1118,7 @@ function registerListeners() {
     if (!tabId) return;
     const eventParams = params;
     if (method === "Page.javascriptDialogOpening") {
-      if (eventParams?.type === "beforeunload" && autoAcceptBeforeUnloadTabs.has(tabId) && attached.has(tabId)) {
+      if (eventParams?.type === "beforeunload" && autoAcceptBeforeUnloadTabs.has(tabId) && isLiveOwnedTab(tabId) && attached.has(tabId)) {
         const target = typeof source.targetId === "string" ? { targetId: source.targetId } : { tabId };
         await sendDebuggerCommand(target, "Page.handleJavaScriptDialog", { accept: true }).catch(() => {
         });
@@ -1271,6 +1282,7 @@ const executor = /*#__PURE__*/Object.freeze(/*#__PURE__*/Object.defineProperty({
   sendDebuggerCommand,
   setAutoAcceptBeforeUnload,
   setFileInputFiles,
+  setOwnedTabPredicate,
   setOwnedTabProtection,
   startNetworkCapture,
   stopNetworkCapture,
@@ -3294,10 +3306,42 @@ function getOptionalExecutorFn(name) {
     return void 0;
   }
 }
-async function safeEnsureAttached(tabId) {
+function isTabBoundByAnyLease(tabId) {
+  for (const lease of automationSessions.values()) {
+    if (!lease.owned && lease.preferredTabId === tabId) return true;
+  }
+  return false;
+}
+function isTabOwnedByAnyLease(tabId, excludeLeaseKey) {
+  for (const [key, lease] of automationSessions.entries()) {
+    if (excludeLeaseKey !== void 0 && key === excludeLeaseKey) continue;
+    if (lease.owned && (lease.preferredTabId === tabId || lease.ownedTabIds.has(tabId))) return true;
+  }
+  return false;
+}
+function isTabOwnedForCdpAutomation(tabId) {
+  if (isTabBoundByAnyLease(tabId)) return false;
+  return closingTabs.has(tabId) || isTabOwnedByAnyLease(tabId);
+}
+function setOwnedCdpFlags(tabId, enabled) {
+  const setAutoAccept = getOptionalExecutorFn("setAutoAcceptBeforeUnload");
+  const setProtected = getOptionalExecutorFn("setOwnedTabProtection");
+  setAutoAccept?.(tabId, enabled);
+  setProtected?.(tabId, enabled);
+}
+function revokeOwnedCdpFlagsIfUnowned(tabId, excludeLeaseKey) {
+  if (isTabBoundByAnyLease(tabId) || !isTabOwnedByAnyLease(tabId, excludeLeaseKey)) {
+    setOwnedCdpFlags(tabId, false);
+  }
+}
+getOptionalExecutorFn("setOwnedTabPredicate")?.(
+  (tabId) => isTabOwnedForCdpAutomation(tabId)
+);
+async function safeEnsureAttached(tabId, opts) {
   try {
-    const setAutoAccept = getOptionalExecutorFn("setAutoAcceptBeforeUnload");
-    setAutoAccept?.(tabId, true);
+    if (opts?.autoAcceptBeforeUnload && isTabOwnedForCdpAutomation(tabId)) {
+      setOwnedCdpFlags(tabId, true);
+    }
     const ensureAttached = getOptionalExecutorFn("ensureAttached");
     if (ensureAttached) await ensureAttached(tabId, false);
   } catch {
@@ -3320,14 +3364,17 @@ async function closeTabQuietly(tabId, knownTab) {
   if (initialSiblings.length <= 1 || !initialSiblings.some((other) => other.id !== tabId)) {
     return;
   }
-  const canAttachForBeforeUnload = !tab.discarded && tab.status !== "unloaded" && isSafeNavigationUrl(tab.url ?? "");
+  const canAttachForBeforeUnload = !tab.discarded && tab.status !== "unloaded" && isSafeNavigationUrl(tab.url ?? "") && !isTabBoundByAnyLease(tabId);
+  const markedClosing = !closingTabs.has(tabId);
+  if (markedClosing) closingTabs.add(tabId);
   if (canAttachForBeforeUnload) {
-    await safeEnsureAttached(tabId);
+    await safeEnsureAttached(tabId, { autoAcceptBeforeUnload: true });
   } else {
     await safeDetach(tabId);
   }
   const liveSiblings = await chrome.tabs.query({ windowId: tab.windowId }).catch(() => []);
   if (liveSiblings.length <= 1 || !liveSiblings.some((other) => other.id !== tabId)) {
+    if (markedClosing) closingTabs.delete(tabId);
     if (canAttachForBeforeUnload) await safeDetach(tabId);
     return;
   }
@@ -3384,6 +3431,7 @@ async function closeTabQuietly(tabId, knownTab) {
       }
     }
     chrome.tabs.onRemoved?.removeListener?.(onRemovedListener);
+    if (markedClosing) closingTabs.delete(tabId);
     if (stillAlive) {
       await safeDetach(tabId);
     } else {
@@ -3415,7 +3463,9 @@ async function closeExistingWindowTab(tabId) {
       }
       return;
     }
-    await safeEnsureAttached(tabId);
+    const markedClosing = !closingTabs.has(tabId);
+    if (markedClosing) closingTabs.add(tabId);
+    await safeEnsureAttached(tabId, { autoAcceptBeforeUnload: true });
     let settled = false;
     let checkTimer = null;
     let timeoutTimer = null;
@@ -3468,6 +3518,7 @@ async function closeExistingWindowTab(tabId) {
       finishSettle();
     } finally {
       finishSettle();
+      if (markedClosing) closingTabs.delete(tabId);
       await safeDetach(tabId);
       evictTab(tabId);
     }
@@ -3581,6 +3632,11 @@ async function removeLeaseSession(leaseKey) {
   automationSessions.delete(leaseKey);
   sessionOverrides.delete(leaseKey);
   scheduleIdleAlarm(leaseKey, IDLE_TIMEOUT_NONE);
+  if (existing) {
+    for (const id of getSessionTabIds(existing)) {
+      revokeOwnedCdpFlagsIfUnowned(id, leaseKey);
+    }
+  }
   await persistRuntimeState();
 }
 function resetWindowIdleTimer(leaseKey, remainingMs) {
@@ -4434,20 +4490,21 @@ function setLeaseSession(leaseKey, session) {
   if (existing?.idleTimer) clearTimeout(existing.idleTimer);
   const timeout = getIdleTimeout(leaseKey);
   const built = makeSession(leaseKey, session);
-  if (built.owned) {
-    const setAutoAccept = getOptionalExecutorFn("setAutoAcceptBeforeUnload");
-    const setProtected = getOptionalExecutorFn("setOwnedTabProtection");
-    for (const id of built.ownedTabIds) {
-      setAutoAccept?.(id, true);
-      setProtected?.(id, true);
-    }
-  }
   automationSessions.set(leaseKey, {
     ...built,
     idleTimer: null,
     idleDeadlineAt: timeout <= 0 ? 0 : Date.now() + timeout,
     lastActivityAt: Date.now()
   });
+  if (built.owned) {
+    for (const id of built.ownedTabIds) {
+      if (!isTabBoundByAnyLease(id)) {
+        setOwnedCdpFlags(id, true);
+      }
+    }
+  } else if (built.preferredTabId !== null) {
+    setOwnedCdpFlags(built.preferredTabId, false);
+  }
   void persistRuntimeState();
 }
 async function resolveCommandTabId(cmd) {
@@ -4776,8 +4833,9 @@ async function handleNavigate(cmd, leaseKey) {
   let resolved = null;
   if (cmdTabId === void 0 && getTabPlacement(leaseKey) === "existing-window") {
     const existing = automationSessions.get(leaseKey);
+    const canAdopt = !existing || existing.owned && (existing.preferredTabId === null || await isTabBlankPage(existing.preferredTabId));
     const hasArmedCapture = existing?.preferredTabId !== null && existing?.preferredTabId !== void 0 && hasActiveNetworkCapture(existing.preferredTabId);
-    if (!hasArmedCapture && (!existing || existing.preferredTabId === null || await isTabBlankPage(existing.preferredTabId))) {
+    if (canAdopt && !hasArmedCapture) {
       resolved = await withLeaseMutation(() => findAndAdoptExistingWindowTabUnlocked(leaseKey, cmd.url));
     }
   }
@@ -4785,9 +4843,11 @@ async function handleNavigate(cmd, leaseKey) {
     resolved = await resolveTab(cmdTabId, leaseKey, void 0, cmd);
   }
   const tabId = resolved.tabId;
+  const resolvedSession = automationSessions.get(leaseKey);
+  const isOwnedNavigation = resolvedSession?.owned === true && !isTabBoundByAnyLease(tabId);
   const beforeTab = resolved.tab ?? await chrome.tabs.get(tabId);
-  if (getTabPlacement(leaseKey) === "existing-window" && beforeTab.windowId !== void 0) {
-    const activeOwned = /* @__PURE__ */ new Set([tabId, ...automationSessions.get(leaseKey)?.ownedTabIds ?? []]);
+  if (isOwnedNavigation && getTabPlacement(leaseKey) === "existing-window" && beforeTab.windowId !== void 0) {
+    const activeOwned = /* @__PURE__ */ new Set([tabId, ...resolvedSession.ownedTabIds]);
     await withLeaseMutation(() => sweepExtraIdleTabsInWindowUnlocked(leaseKey, beforeTab.windowId, activeOwned));
   }
   const beforeNormalized = normalizeUrlForComparison(beforeTab.url);
@@ -4800,10 +4860,19 @@ async function handleNavigate(cmd, leaseKey) {
   if (canSkipNavigation) {
     return pageScopedResult(cmd.id, tabId, { title: beforeTab.title, url: beforeTab.url, timedOut: false });
   }
-  if (getTabPlacement(leaseKey) === "existing-window" && !beforeTab.discarded && beforeTab.status !== "unloaded" && isSafeNavigationUrl(beforeTab.url ?? "")) {
-    await safeEnsureAttached(tabId);
+  if (isOwnedNavigation) {
+    if (getTabPlacement(leaseKey) === "existing-window" && !beforeTab.discarded && beforeTab.status !== "unloaded" && isSafeNavigationUrl(beforeTab.url ?? "")) {
+      await safeEnsureAttached(tabId, { autoAcceptBeforeUnload: true });
+    } else {
+      setOwnedCdpFlags(tabId, true);
+    }
+  } else {
+    setOwnedCdpFlags(tabId, false);
+    if (!hasArmedCaptureOnTab) {
+      await detach(tabId);
+    }
   }
-  const releaseAfterNavigation = !hasArmedCaptureOnTab;
+  const releaseAfterNavigation = isOwnedNavigation && !hasArmedCaptureOnTab;
   let reloadStarted = !requireFreshSameUrlLoad;
   let completedDuringTrigger = false;
   let onUpdatedDone = null;
@@ -5686,6 +5755,7 @@ async function handleDialogCommand(cmd, leaseKey) {
 }
 async function handoffOwnedTab(leaseKey, session, tabId) {
   const pageId = await resolveTargetId(tabId).catch(() => void 0);
+  revokeOwnedCdpFlagsIfUnowned(tabId, leaseKey);
   if (!isTabSharedWithOtherLease(leaseKey, tabId)) {
     await safeDetach(tabId);
   }

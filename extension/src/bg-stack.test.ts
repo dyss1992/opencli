@@ -326,4 +326,280 @@ describe('local v2.2.0 bg-stack existing-window workflow', () => {
     expect(tabs.has(2)).toBe(true);
     bg.__test__.resetReconnectState();
   });
+
+  it('never sweeps sibling tabs or auto-accepts beforeunload on a bound user tab in existing-window mode', async () => {
+    const tabs = new Map<number, chrome.tabs.Tab>([
+      [1, {
+        id: 1, windowId: 100, index: 0, active: true, pinned: true, highlighted: false,
+        incognito: false, selected: false, discarded: false, autoDiscardable: true, groupId: -1,
+        status: 'complete', url: 'https://pinned.example/', title: 'Pinned',
+      }],
+      [2, {
+        id: 2, windowId: 100, index: 1, active: false, pinned: false, highlighted: false,
+        incognito: false, selected: false, discarded: false, autoDiscardable: true, groupId: -1,
+        status: 'complete', url: 'https://user.example/draft', title: 'Draft',
+      }],
+      [3, {
+        id: 3, windowId: 100, index: 2, active: false, pinned: false, highlighted: false,
+        incognito: false, selected: false, discarded: false, autoDiscardable: true, groupId: -1,
+        status: 'complete', url: 'https://other.example/keep', title: 'Other User Tab',
+      }],
+    ]);
+    const tabUpdateListeners: TabUpdateListener[] = [];
+    const debuggerEventListeners: DebuggerEventListener[] = [];
+    const sendCommand = vi.fn(async (_target: unknown, method: string) => {
+      if (method === 'Runtime.evaluate') return { result: { value: 'ok' } };
+      return {};
+    });
+
+    const chromeMock = {
+      windows: {
+        getAll: vi.fn(async () => [{ id: 100, focused: true, state: 'normal', type: 'normal' }]),
+        get: vi.fn(async (id: number) => ({ id, focused: true, state: 'normal', type: 'normal' })),
+        onRemoved: { addListener: vi.fn() },
+      },
+      tabs: {
+        query: vi.fn(async (q?: { windowId?: number }) =>
+          [...tabs.values()].filter(t => q?.windowId === undefined || t.windowId === q.windowId),
+        ),
+        get: vi.fn(async (id: number) => {
+          const tab = tabs.get(id);
+          if (!tab) throw new Error(`No tab with id: ${id}`);
+          return { ...tab };
+        }),
+        update: vi.fn(async (id: number, props: chrome.tabs.UpdateProperties) => {
+          for (const fn of debuggerEventListeners) {
+            fn({ tabId: id }, 'Page.javascriptDialogOpening', { type: 'beforeunload', message: 'Unsaved changes' });
+          }
+          await Promise.resolve();
+          const tab = tabs.get(id)!;
+          const updated = { ...tab, ...props, status: 'complete' as const };
+          tabs.set(id, updated);
+          for (const fn of tabUpdateListeners) fn(id, { status: 'complete', url: updated.url }, updated);
+          return { ...updated };
+        }),
+        remove: vi.fn(async (id: number) => { tabs.delete(id); }),
+        onUpdated: {
+          addListener: vi.fn((fn: TabUpdateListener) => { tabUpdateListeners.push(fn); }),
+          removeListener: vi.fn((fn: TabUpdateListener) => {
+            const idx = tabUpdateListeners.indexOf(fn);
+            if (idx >= 0) tabUpdateListeners.splice(idx, 1);
+          }),
+        },
+        onRemoved: { addListener: vi.fn(), removeListener: vi.fn() },
+        onCreated: { addListener: vi.fn() },
+      },
+      tabGroups: { TAB_GROUP_ID_NONE: -1, query: vi.fn(async () => []) },
+      debugger: {
+        attach: vi.fn(async () => {}),
+        detach: vi.fn(async () => {}),
+        sendCommand,
+        getTargets: vi.fn(async () => [...tabs.values()].map(t => ({ tabId: t.id, id: `target-${t.id}`, type: 'page', url: t.url }))),
+        onDetach: { addListener: vi.fn() },
+        onEvent: { addListener: vi.fn((fn: DebuggerEventListener) => { debuggerEventListeners.push(fn); }) },
+      },
+      alarms: { create: vi.fn(), clear: vi.fn(async () => true), onAlarm: { addListener: vi.fn() } },
+      storage: {
+        local: { get: vi.fn(async () => ({})), set: vi.fn(async () => {}), remove: vi.fn(async () => {}) },
+        session: { get: vi.fn(async () => ({})), set: vi.fn(async () => {}) },
+      },
+      runtime: {
+        id: 'opencli-test',
+        getManifest: vi.fn(() => ({ version: '1.0.29.2', permissions: ['debugger', 'tabs'] })),
+        reload: vi.fn(),
+        onInstalled: { addListener: vi.fn() },
+        onStartup: { addListener: vi.fn() },
+        onMessage: { addListener: vi.fn() },
+      },
+    };
+
+    vi.stubGlobal('chrome', chromeMock);
+    vi.stubGlobal('WebSocket', class MockWebSocket {
+      static OPEN = 1;
+      readyState = 0;
+      send = vi.fn();
+      close = vi.fn();
+    });
+    vi.doUnmock('./cdp');
+
+    const bg = await import('./background');
+    const bindRes = await bg.__test__.handleCommand({
+      id: 'bind-1',
+      action: 'bind',
+      session: 'user-work',
+      surface: 'browser',
+      tabPlacement: 'existing-window',
+      bindTabId: 2,
+    });
+    expect(bindRes.ok).toBe(true);
+
+    const navRes = await bg.__test__.handleCommand({
+      id: 'nav-bound-1',
+      action: 'navigate',
+      session: 'user-work',
+      surface: 'browser',
+      tabPlacement: 'existing-window',
+      url: 'https://user.example/next',
+    });
+    expect(navRes.ok).toBe(true);
+    expect(tabs.has(3)).toBe(true);
+    expect(chromeMock.tabs.remove).not.toHaveBeenCalled();
+    expect(sendCommand).not.toHaveBeenCalledWith(
+      { tabId: 2 },
+      'Page.handleJavaScriptDialog',
+      expect.objectContaining({ accept: true }),
+    );
+    bg.__test__.resetReconnectState();
+  });
+
+  it('revokes owned CDP flags when an owned workbench tab is released and later bound as a user tab', async () => {
+    const tabs = new Map<number, chrome.tabs.Tab>([
+      [1, {
+        id: 1, windowId: 100, index: 0, active: true, pinned: true, highlighted: false,
+        incognito: false, selected: false, discarded: false, autoDiscardable: true, groupId: -1,
+        status: 'complete', url: 'https://pinned.example/', title: 'Pinned',
+      }],
+      [2, {
+        id: 2, windowId: 100, index: 1, active: false, pinned: false, highlighted: false,
+        incognito: false, selected: false, discarded: false, autoDiscardable: true, groupId: -1,
+        status: 'complete', url: 'https://myseller.taobao.com/home.htm/SellManage/all', title: 'SellManage',
+      }],
+    ]);
+    const tabUpdateListeners: TabUpdateListener[] = [];
+    const debuggerEventListeners: DebuggerEventListener[] = [];
+    const sendCommand = vi.fn(async (_target: unknown, method: string) => {
+      if (method === 'Runtime.evaluate') return { result: { value: 'ok' } };
+      return {};
+    });
+
+    const chromeMock = {
+      windows: {
+        getAll: vi.fn(async () => [{ id: 100, focused: true, state: 'normal', type: 'normal' }]),
+        get: vi.fn(async (id: number) => ({ id, focused: true, state: 'normal', type: 'normal' })),
+        onRemoved: { addListener: vi.fn() },
+      },
+      tabs: {
+        query: vi.fn(async (q?: { windowId?: number }) =>
+          [...tabs.values()].filter(t => q?.windowId === undefined || t.windowId === q.windowId),
+        ),
+        get: vi.fn(async (id: number) => {
+          const tab = tabs.get(id);
+          if (!tab) throw new Error(`No tab with id: ${id}`);
+          return { ...tab };
+        }),
+        update: vi.fn(async (id: number, props: chrome.tabs.UpdateProperties) => {
+          for (const fn of debuggerEventListeners) {
+            fn({ tabId: id }, 'Page.javascriptDialogOpening', { type: 'beforeunload', message: 'Unsaved' });
+          }
+          await Promise.resolve();
+          const tab = tabs.get(id)!;
+          const updated = { ...tab, ...props, status: 'complete' as const };
+          tabs.set(id, updated);
+          for (const fn of tabUpdateListeners) fn(id, { status: 'complete', url: updated.url }, updated);
+          return { ...updated };
+        }),
+        remove: vi.fn(async (id: number) => { tabs.delete(id); }),
+        onUpdated: {
+          addListener: vi.fn((fn: TabUpdateListener) => { tabUpdateListeners.push(fn); }),
+          removeListener: vi.fn((fn: TabUpdateListener) => {
+            const idx = tabUpdateListeners.indexOf(fn);
+            if (idx >= 0) tabUpdateListeners.splice(idx, 1);
+          }),
+        },
+        onRemoved: { addListener: vi.fn(), removeListener: vi.fn() },
+        onCreated: { addListener: vi.fn() },
+      },
+      tabGroups: { TAB_GROUP_ID_NONE: -1, query: vi.fn(async () => []) },
+      debugger: {
+        attach: vi.fn(async () => {}),
+        detach: vi.fn(async () => {}),
+        sendCommand,
+        getTargets: vi.fn(async () => [...tabs.values()].map(t => ({ tabId: t.id, id: `target-${t.id}`, type: 'page', url: t.url }))),
+        onDetach: { addListener: vi.fn() },
+        onEvent: { addListener: vi.fn((fn: DebuggerEventListener) => { debuggerEventListeners.push(fn); }) },
+      },
+      alarms: { create: vi.fn(), clear: vi.fn(async () => true), onAlarm: { addListener: vi.fn() } },
+      storage: {
+        local: { get: vi.fn(async () => ({})), set: vi.fn(async () => {}), remove: vi.fn(async () => {}) },
+        session: { get: vi.fn(async () => ({})), set: vi.fn(async () => {}) },
+      },
+      runtime: {
+        id: 'opencli-test',
+        getManifest: vi.fn(() => ({ version: '1.0.29.2', permissions: ['debugger', 'tabs'] })),
+        reload: vi.fn(),
+        onInstalled: { addListener: vi.fn() },
+        onStartup: { addListener: vi.fn() },
+        onMessage: { addListener: vi.fn() },
+      },
+    };
+
+    vi.stubGlobal('chrome', chromeMock);
+    vi.stubGlobal('WebSocket', class MockWebSocket {
+      static OPEN = 1;
+      readyState = 0;
+      send = vi.fn();
+      close = vi.fn();
+    });
+    vi.doUnmock('./cdp');
+
+    const bg = await import('./background');
+    // 1. Owned existing-window navigation adopts tab 2 and auto-accepts beforeunload
+    const ownedNav = await bg.__test__.handleCommand({
+      id: 'owned-nav-1',
+      action: 'navigate',
+      session: 'site:qn:product',
+      surface: 'adapter',
+      siteSession: 'persistent',
+      tabPlacement: 'existing-window',
+      url: 'https://myseller.taobao.com/home.htm/SellManage/on_sale',
+    });
+    expect(ownedNav.ok).toBe(true);
+    expect(sendCommand).toHaveBeenCalledWith(
+      { tabId: 2 },
+      'Page.handleJavaScriptDialog',
+      { accept: true },
+    );
+
+    // 2. Release owned lease -> workbench tab 2 is preserved, owned flags revoked
+    const leaseKey = bg.__test__.getLeaseKey('site:qn:product', 'adapter');
+    await bg.__test__.releaseLease(leaseKey);
+    expect(tabs.has(2)).toBe(true);
+
+    // 3. User opens a sibling tab 4 and binds tab 2 as a user-bound session
+    tabs.set(4, {
+      id: 4, windowId: 100, index: 2, active: false, pinned: false, highlighted: false,
+      incognito: false, selected: false, discarded: false, autoDiscardable: true, groupId: -1,
+      status: 'complete', url: 'https://user.example/keep-me', title: 'Keep Me',
+    });
+    sendCommand.mockClear();
+    chromeMock.tabs.remove.mockClear();
+
+    const bindRes = await bg.__test__.handleCommand({
+      id: 'rebind-2',
+      action: 'bind',
+      session: 'user-rebound',
+      surface: 'browser',
+      tabPlacement: 'existing-window',
+      bindTabId: 2,
+    });
+    expect(bindRes.ok).toBe(true);
+
+    const boundNav = await bg.__test__.handleCommand({
+      id: 'bound-nav-2',
+      action: 'navigate',
+      session: 'user-rebound',
+      surface: 'browser',
+      tabPlacement: 'existing-window',
+      url: 'https://myseller.taobao.com/home.htm/SellManage/warehouse',
+    });
+    expect(boundNav.ok).toBe(true);
+    expect(tabs.has(4)).toBe(true);
+    expect(chromeMock.tabs.remove).not.toHaveBeenCalled();
+    expect(sendCommand).not.toHaveBeenCalledWith(
+      { tabId: 2 },
+      'Page.handleJavaScriptDialog',
+      expect.objectContaining({ accept: true }),
+    );
+    bg.__test__.resetReconnectState();
+  });
 });
