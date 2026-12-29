@@ -35,6 +35,26 @@ export type ConsoleMessageEntry = {
 const CONSOLE_BUFFER_LIMIT = 200;
 const openDialogs = new Map<number, TrackedDialogState>();
 const consoleBuffers = new Map<number, ConsoleMessageEntry[]>();
+const autoAcceptBeforeUnloadTabs = new Set<number>();
+const ownedProtectedTabs = new Set<number>();
+
+/** Mark an owned automation tab so beforeunload leave-confirmation dialogs are auto-accepted. */
+export function setAutoAcceptBeforeUnload(tabId: number, enabled: boolean): void {
+  if (enabled) {
+    autoAcceptBeforeUnloadTabs.add(tabId);
+  } else {
+    autoAcceptBeforeUnloadTabs.delete(tabId);
+  }
+}
+
+/** Mark an owned automation tab so Chrome Memory Saver discard is prevented and discarded tabs are revived. */
+export function setOwnedTabProtection(tabId: number, enabled: boolean): void {
+  if (enabled) {
+    ownedProtectedTabs.add(tabId);
+  } else {
+    ownedProtectedTabs.delete(tabId);
+  }
+}
 
 const tabFrameContexts = new Map<number, Map<string, number>>();
 const frameTargets = new Map<string, string>();
@@ -129,10 +149,16 @@ type NetworkCaptureEntry = {
   timestamp: number;
 };
 
+export const CDP_MAX_NETWORK_CAPTURE_ENTRIES = 500;
+export const CDP_NETWORK_CAPTURE_IDLE_TTL_MS = 5 * 60_000;
+
 type NetworkCaptureState = {
+  generation: number;
   patterns: string[];
   entries: NetworkCaptureEntry[];
   requestToIndex: Map<string, number>;
+  lastActivityAt: number;
+  expiryTimer: ReturnType<typeof setTimeout> | null;
 };
 
 export type DownloadWaitResult = {
@@ -150,6 +176,7 @@ export type DownloadWaitResult = {
 };
 
 const networkCaptures = new Map<number, NetworkCaptureState>();
+let nextNetworkCaptureGeneration = 1;
 
 /**
  * Default deadline for a single chrome.debugger command. chrome.debugger has
@@ -218,7 +245,9 @@ function isDebuggableUrl(url?: string): boolean {
 }
 
 // Checking a target must not reload a bound page or override Chrome's Memory Saver policy.
-async function checkAttachTarget(tabId: number): Promise<void> {
+// Owned automation tabs explicitly opted in via setOwnedTabProtection() are protected from
+// background discard and revived if Chrome already unloaded them.
+async function checkAttachTarget(tabId: number, reviveDiscarded: boolean = ownedProtectedTabs.has(tabId)): Promise<void> {
   let tab: chrome.tabs.Tab;
   try {
     tab = await chrome.tabs.get(tabId);
@@ -226,15 +255,31 @@ async function checkAttachTarget(tabId: number): Promise<void> {
     attached.delete(tabId);
     throw new Error(`Tab ${tabId} no longer exists`);
   }
-  if (tab.discarded || tab.status === 'unloaded') {
-    attached.delete(tabId);
-    throw new CommandFailure('tab_discarded', 'Chrome unloaded the selected tab.',
-      'Activate the tab in Chrome, wait for it to load and verify its contents before retrying.');
-  }
   if (!isDebuggableUrl(tab.url)) {
     attached.delete(tabId);
     throw new CommandFailure('attach_restricted', 'Chrome does not allow debugging this tab.',
       'Select a regular web page and check the tab identity.');
+  }
+  if (reviveDiscarded) {
+    if (tab.autoDiscardable === true && typeof chrome.tabs.update === 'function') {
+      await chrome.tabs.update(tabId, { autoDiscardable: false }).catch(() => {});
+    }
+    if (tab.discarded || tab.status === 'unloaded') {
+      attached.delete(tabId);
+      await chrome.tabs.reload(tabId);
+      for (let attempt = 0; attempt < 50; attempt++) {
+        const current = await chrome.tabs.get(tabId);
+        if (!current.discarded && current.status !== 'unloaded') return;
+        if (attempt === 49) throw new Error(`Tab ${tabId} remained unloaded after reload`);
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      return;
+    }
+  }
+  if (tab.discarded || tab.status === 'unloaded') {
+    attached.delete(tabId);
+    throw new CommandFailure('tab_discarded', 'Chrome unloaded the selected tab.',
+      'Activate the tab in Chrome, wait for it to load and verify its contents before retrying.');
   }
 }
 
@@ -269,7 +314,7 @@ export async function ensureAttached(tabId: number, aggressiveRetry: boolean = f
   // non-navigate command that triggers a re-attach (a stale-attach health-check
   // failure during SPA navigation or third-party debugger interference) leaves
   // network-capture-read returning [] even though requests fired.
-  const preservedNetworkCapture = networkCaptures.get(tabId);
+  const preservedNetworkCapture = getActiveNetworkCaptureState(tabId);
   const preservedConsoleBuffer = consoleBuffers.get(tabId);
 
   for (let attempt = 1; attempt <= MAX_ATTACH_RETRIES; attempt++) {
@@ -292,7 +337,13 @@ export async function ensureAttached(tabId: number, aggressiveRetry: boolean = f
     }
   }
 
-  if (lastError) throw new Error(`attach failed: ${lastError}`);
+  if (lastError) {
+    if (preservedNetworkCapture && networkCaptures.get(tabId) === preservedNetworkCapture) {
+      clearNetworkCaptureExpiryTimer(preservedNetworkCapture);
+      networkCaptures.delete(tabId);
+    }
+    throw new Error(`attach failed: ${lastError}`);
+  }
   attached.set(tabId, new AbortController());
   await sendDebuggerCommand({ tabId }, 'Page.enable', undefined, CDP_PROBE_TIMEOUT_MS).catch(() => {});
 
@@ -311,18 +362,49 @@ export async function ensureAttached(tabId: number, aggressiveRetry: boolean = f
     );
   }
 
-  // Restore network capture that the re-attach (detach + onDetach) tore down.
-  // The detach always disables the CDP Network domain, so re-enable it and put
-  // the accumulated capture state back unconditionally. Done last (after the
-  // awaits above) so it wins over the onDetach handler's delete, which fires
-  // while those awaits yield to the event loop.
+  // Restore network capture across forced re-attach. Active chrome.debugger.detach()
+  // in Chromium disables the CDP Network domain without emitting onDetach (whereas
+  // external detach / mocks may emit onDetach and remove the Map entry). Handle
+  // both Map-empty and original-entry-still-present cases, compute remaining TTL
+  // from post-await time against lastActivityAt, protect any newer capture that
+  // replaced the preserved one, and clear residual state on expiry or failure.
   if (preservedNetworkCapture) {
-    try {
-      await sendDebuggerCommand({ tabId }, 'Network.enable');
-      networkCaptures.set(tabId, preservedNetworkCapture);
-    } catch {
-      // Leave capture cleared rather than arm a half-attached Network domain;
-      // the next start-capture re-arms cleanly.
+    clearNetworkCaptureExpiryTimer(preservedNetworkCapture);
+    const currentBeforeEnable = networkCaptures.get(tabId);
+    if (!currentBeforeEnable || currentBeforeEnable === preservedNetworkCapture) {
+      if (Date.now() - preservedNetworkCapture.lastActivityAt >= CDP_NETWORK_CAPTURE_IDLE_TTL_MS) {
+        if (currentBeforeEnable === preservedNetworkCapture) {
+          networkCaptures.delete(tabId);
+        }
+      } else {
+        try {
+          await sendDebuggerCommand({ tabId }, 'Network.enable');
+          const currentAfterEnable = networkCaptures.get(tabId);
+          if (!currentAfterEnable || currentAfterEnable === preservedNetworkCapture) {
+            const afterNow = Date.now();
+            if (afterNow - preservedNetworkCapture.lastActivityAt >= CDP_NETWORK_CAPTURE_IDLE_TTL_MS) {
+              if (currentAfterEnable === preservedNetworkCapture) {
+                networkCaptures.delete(tabId);
+              }
+              if (attached.has(tabId)) {
+                void sendDebuggerCommand({ tabId }, 'Network.disable').catch(() => {});
+              }
+            } else {
+              if (!currentAfterEnable) {
+                networkCaptures.set(tabId, preservedNetworkCapture);
+              }
+              scheduleNetworkCaptureExpiry(tabId, preservedNetworkCapture, afterNow);
+            }
+          }
+        } catch {
+          clearNetworkCaptureExpiryTimer(preservedNetworkCapture);
+          if (networkCaptures.get(tabId) === preservedNetworkCapture) {
+            networkCaptures.delete(tabId);
+          }
+          // Leave capture cleared rather than arm a half-attached Network domain;
+          // the next start-capture re-arms cleanly.
+        }
+      }
     }
   }
 }
@@ -880,12 +962,57 @@ function normalizeHeaders(headers: unknown): Record<string, string> {
   return out;
 }
 
+function clearNetworkCaptureExpiryTimer(state: NetworkCaptureState | undefined): void {
+  if (state?.expiryTimer !== null && state?.expiryTimer !== undefined) {
+    clearTimeout(state.expiryTimer);
+    state.expiryTimer = null;
+  }
+}
+
+function deleteNetworkCaptureState(tabId: number, options?: { disableNetwork?: boolean }): boolean {
+  const state = networkCaptures.get(tabId);
+  if (!state) return false;
+  clearNetworkCaptureExpiryTimer(state);
+  networkCaptures.delete(tabId);
+  if (options?.disableNetwork && attached.has(tabId)) {
+    void sendDebuggerCommand({ tabId }, 'Network.disable').catch(() => {});
+  }
+  return true;
+}
+
+function scheduleNetworkCaptureExpiry(tabId: number, state: NetworkCaptureState, now: number = Date.now()): void {
+  clearNetworkCaptureExpiryTimer(state);
+  const remainingMs = Math.max(0, CDP_NETWORK_CAPTURE_IDLE_TTL_MS - (now - state.lastActivityAt));
+  const expectedGeneration = state.generation;
+  state.expiryTimer = setTimeout(() => {
+    state.expiryTimer = null;
+    const current = networkCaptures.get(tabId);
+    if (!current || current !== state || current.generation !== expectedGeneration) return;
+    const elapsed = Date.now() - current.lastActivityAt;
+    if (elapsed < CDP_NETWORK_CAPTURE_IDLE_TTL_MS) {
+      scheduleNetworkCaptureExpiry(tabId, current);
+      return;
+    }
+    deleteNetworkCaptureState(tabId, { disableNetwork: true });
+  }, remainingMs);
+}
+
+function getActiveNetworkCaptureState(tabId: number, now: number = Date.now()): NetworkCaptureState | undefined {
+  const state = networkCaptures.get(tabId);
+  if (!state) return undefined;
+  if (now - state.lastActivityAt >= CDP_NETWORK_CAPTURE_IDLE_TTL_MS) {
+    deleteNetworkCaptureState(tabId, { disableNetwork: true });
+    return undefined;
+  }
+  return state;
+}
+
 function getOrCreateNetworkCaptureEntry(tabId: number, requestId: string, fallback?: {
   url?: string;
   method?: string;
   requestHeaders?: Record<string, string>;
 }): NetworkCaptureEntry | null {
-  const state = networkCaptures.get(tabId);
+  const state = getActiveNetworkCaptureState(tabId);
   if (!state) return null;
   const existingIndex = state.requestToIndex.get(requestId);
   if (existingIndex !== undefined) {
@@ -893,6 +1020,14 @@ function getOrCreateNetworkCaptureEntry(tabId: number, requestId: string, fallba
   }
   const url = fallback?.url || '';
   if (!shouldCaptureUrl(url, state.patterns)) return null;
+  if (state.entries.length >= CDP_MAX_NETWORK_CAPTURE_ENTRIES) {
+    const overflow = state.entries.length - CDP_MAX_NETWORK_CAPTURE_ENTRIES + 1;
+    state.entries.splice(0, overflow);
+    state.requestToIndex.clear();
+    for (let i = 0; i < state.entries.length; i++) {
+      state.requestToIndex.set(state.entries[i].requestId, i);
+    }
+  }
   const entry: NetworkCaptureEntry = {
     kind: 'cdp',
     requestId,
@@ -911,17 +1046,36 @@ export async function startNetworkCapture(
   pattern?: string,
 ): Promise<void> {
   await ensureAttached(tabId);
-  await sendDebuggerCommand({ tabId }, 'Network.enable');
-  networkCaptures.set(tabId, {
+  const previousState = networkCaptures.get(tabId);
+  clearNetworkCaptureExpiryTimer(previousState);
+  try {
+    await sendDebuggerCommand({ tabId }, 'Network.enable');
+  } catch (err) {
+    if (previousState && networkCaptures.get(tabId) === previousState) {
+      scheduleNetworkCaptureExpiry(tabId, previousState);
+    }
+    throw err;
+  }
+  const now = Date.now();
+  clearNetworkCaptureExpiryTimer(networkCaptures.get(tabId));
+  const state: NetworkCaptureState = {
+    generation: nextNetworkCaptureGeneration++,
     patterns: normalizeCapturePatterns(pattern),
     entries: [],
     requestToIndex: new Map(),
-  });
+    lastActivityAt: now,
+    expiryTimer: null,
+  };
+  networkCaptures.set(tabId, state);
+  scheduleNetworkCaptureExpiry(tabId, state, now);
 }
 
 export async function readNetworkCapture(tabId: number, retainIncomplete = false): Promise<NetworkCaptureEntry[]> {
-  const state = networkCaptures.get(tabId);
+  const now = Date.now();
+  const state = getActiveNetworkCaptureState(tabId, now);
   if (!state) return [];
+  state.lastActivityAt = now;
+  scheduleNetworkCaptureExpiry(tabId, state, now);
   // A request can be visible in the page before CDP finishes fetching its
   // response body. Return a snapshot, but retain unfinished entries so a
   // later read can observe the completed response instead of losing it.
@@ -945,8 +1099,20 @@ export async function readNetworkCapture(tabId: number, retainIncomplete = false
   return entries;
 }
 
+export function stopNetworkCapture(tabId: number): void {
+  deleteNetworkCaptureState(tabId, { disableNetwork: true });
+}
+
 export function hasActiveNetworkCapture(tabId: number): boolean {
-  return networkCaptures.has(tabId);
+  return getActiveNetworkCaptureState(tabId) !== undefined;
+}
+
+export function hasAnyActiveNetworkCapture(): boolean {
+  const now = Date.now();
+  for (const tabId of [...networkCaptures.keys()]) {
+    if (getActiveNetworkCaptureState(tabId, now) !== undefined) return true;
+  }
+  return false;
 }
 
 function clearFrameTargetsForTab(tabId: number): void {
@@ -1053,9 +1219,9 @@ export async function detach(tabId: number): Promise<void> {
   clearFrameTargetsForTab(tabId);
   openDialogs.delete(tabId);
   consoleBuffers.delete(tabId);
+  deleteNetworkCaptureState(tabId);
   if (!attached.has(tabId)) return;
   attached.delete(tabId);
-  networkCaptures.delete(tabId);
   tabFrameContexts.delete(tabId);
   try { await chrome.debugger.detach({ tabId }); } catch { /* ignore */ }
 }
@@ -1065,7 +1231,9 @@ export function registerListeners(): void {
     attached.delete(tabId);
     openDialogs.delete(tabId);
     consoleBuffers.delete(tabId);
-    networkCaptures.delete(tabId);
+    autoAcceptBeforeUnloadTabs.delete(tabId);
+    ownedProtectedTabs.delete(tabId);
+    deleteNetworkCaptureState(tabId);
     tabFrameContexts.delete(tabId);
     clearFrameTargetsForTab(tabId);
   });
@@ -1074,15 +1242,19 @@ export function registerListeners(): void {
       attached.delete(source.tabId);
       openDialogs.delete(source.tabId);
       consoleBuffers.delete(source.tabId);
-      networkCaptures.delete(source.tabId);
+      deleteNetworkCaptureState(source.tabId);
       tabFrameContexts.delete(source.tabId);
       clearFrameTargetsForTab(source.tabId);
       return;
     }
     if (source.targetId) clearFrameTarget(source.targetId);
   });
-  // Invalidate attached cache when tab URL changes to non-debuggable
-  chrome.tabs.onUpdated.addListener(async (tabId, info) => {
+  // Invalidate attached cache when tab URL changes to non-debuggable,
+  // and keep owned protected tabs shielded from browser auto-discarding.
+  chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
+    if (ownedProtectedTabs.has(tabId) && attached.has(tabId) && tab?.autoDiscardable === true && typeof chrome.tabs.update === 'function') {
+      chrome.tabs.update(tabId, { autoDiscardable: false }).catch(() => {});
+    }
     if (info.url && !isDebuggableUrl(info.url)) {
       await detach(tabId);
     }
@@ -1092,6 +1264,13 @@ export function registerListeners(): void {
     if (!tabId) return;
     const eventParams = params as Record<string, any> | undefined;
     if (method === 'Page.javascriptDialogOpening') {
+      if (eventParams?.type === 'beforeunload' && autoAcceptBeforeUnloadTabs.has(tabId) && attached.has(tabId)) {
+        const target: chrome.debugger.Debuggee = typeof (source as { targetId?: unknown }).targetId === 'string'
+          ? ({ targetId: (source as { targetId: string }).targetId } as chrome.debugger.Debuggee)
+          : { tabId };
+        await sendDebuggerCommand(target, 'Page.handleJavaScriptDialog', { accept: true }).catch(() => {});
+        return;
+      }
       // Never store or expose defaultPrompt (#2725).
       openDialogs.set(tabId, {
         type: typeof eventParams?.type === 'string' && eventParams.type ? eventParams.type : 'alert',
@@ -1152,7 +1331,7 @@ export function registerListeners(): void {
       });
       return;
     }
-    const state = networkCaptures.get(tabId);
+    const state = getActiveNetworkCaptureState(tabId);
     if (!state) return;
 
     if (method === 'Network.requestWillBeSent') {
